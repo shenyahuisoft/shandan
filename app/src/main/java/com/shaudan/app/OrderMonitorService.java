@@ -53,7 +53,7 @@ public class OrderMonitorService extends AccessibilityService {
     private static final String ACTIVE_TAB = "待抢单";
     private static final String[] TAB_LABELS = {"待抢单", "待取货", "待送达", "已送达", "已取消", "全部"};
     /** 已接单任务页的特征词：出现这些词说明不是待抢单列表，禁止自动刷新。 */
-    private static final String[] TASK_MARKERS = {"订单号", "去取货", "去送达", "确认送达", "开始配送", "上报异常", "联系商家"};
+    private static final String[] TASK_MARKERS = {"订单号", "去取货", "去送达", "确认送达", "开始配送", "上报异常", "联系商家", "导航", "地图", "定位"};
     /** 地址达到这个楼层及以上时，在提醒中特别标注步梯高楼层。 */
     private static final int STAIR_FLOOR_ALERT = 6;
     private static final int FOREGROUND_NOTIFICATION_ID = 1002;
@@ -440,9 +440,12 @@ public class OrderMonitorService extends AccessibilityService {
     }
 
     /** 判定当前是否为「待抢单」列表页。
+     *  只有带底部 tab 栏的列表页才允许自动刷新；订单详情、地图/导航页没有 tab 栏，一律禁止刷新。
      *  待取货/待送达（tab 1/2）是已经抢到手的任务，无论页面内容如何都禁止刷新；
      *  待抢单（tab 0）才允许自动刷新。 */
     private boolean isGrabPage() {
+        // 没有识别到底部 tab 栏 → 不是待抢单列表页（详情/地图/导航等），禁止刷新。
+        if (tabBarTop < 0 || tabBarBottom < 0) return false;
         // 已确认在待取货/待送达 tab：无条件禁止刷新，不依赖页面内容判断，
         // 避免任务卡片里的「x分钟内送达 + km」被误当成待抢单列表。
         if (lastTabPosition == 1 || lastTabPosition == 2) return false;
