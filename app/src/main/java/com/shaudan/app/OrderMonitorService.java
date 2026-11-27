@@ -422,25 +422,34 @@ public class OrderMonitorService extends AccessibilityService {
         executor.execute(() -> handleText(text, tops));
     }
 
-    /** 判定当前是否为「待抢单」列表页：优先看底部选中页签，其次按页面内容识别。 */
+    /** 判定当前是否为「待抢单」列表页。
+     *  待取货/待送达（tab 1/2）是已经抢到手的任务，无论页面内容如何都禁止刷新；
+     *  待抢单（tab 0）才允许自动刷新。 */
     private boolean isGrabPage() {
-        if (ACTIVE_TAB.equals(selectedTab)) {
-            lastTabPosition = 0;
-            return true;
+        // 已确认在待取货/待送达 tab：无条件禁止刷新，不依赖页面内容判断，
+        // 避免任务卡片里的「x分钟内送达 + km」被误当成待抢单列表。
+        if (lastTabPosition == 1 || lastTabPosition == 2) return false;
+        // 已确认在待抢单 tab：有抢单按钮、订单列表特征或空列表刷新按钮，都算待抢单页。
+        if (lastTabPosition == 0) {
+            if (hasGrabButton) return true;
+            if (hasTimeWindow && hasDistanceKm) return true;
+            if (hasRefreshButton) return true;
+            return false;
+        }
+        // 位置未知（服务刚启动/还没点过 tab）：任务页特征词优先视为任务页，
+        // 否则只用明确的抢单页特征保守判定，避免误刷任务页。
+        if (hasTaskMarker) {
+            lastTabPosition = 1;
+            return false;
         }
         if (hasGrabButton) {
             lastTabPosition = 0;
             return true;
         }
-        // 订单列表特征：同时出现「x分钟内送达」和「km 距离」，且不是任务页。
-        if (hasTimeWindow && hasDistanceKm && !hasTaskMarker) {
+        if (hasTimeWindow && hasDistanceKm) {
             lastTabPosition = 0;
             return true;
         }
-        // 只有「刷新订单」按钮的空列表页：只有确认在待抢单 tab 才刷新，
-        // 待取货/待送达页同样有这个按钮，不能只凭按钮判断。
-        if (hasRefreshButton && !hasTaskMarker && lastTabPosition == 0) return true;
-        if (hasTaskMarker && lastTabPosition != 0) lastTabPosition = 1;
         return false;
     }
 
