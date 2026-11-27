@@ -48,6 +48,8 @@ public class OrderMonitorService extends AccessibilityService {
     private static final long USER_TOUCH_COOLDOWN_MS = 2_000;
     private static final String ACTIVE_TAB = "待抢单";
     private static final String[] TAB_LABELS = {"待抢单", "待取货", "待送达", "已送达", "已取消", "全部"};
+    /** 已接单任务页的特征词：出现这些词说明不是待抢单列表，禁止自动刷新。 */
+    private static final String[] TASK_MARKERS = {"订单号", "去取货", "去送达", "确认送达", "开始配送", "上报异常", "联系商家"};
     /** 地址达到这个楼层及以上时，在提醒中特别标注步梯高楼层。 */
     private static final int STAIR_FLOOR_ALERT = 6;
     private static final int FOREGROUND_NOTIFICATION_ID = 1002;
@@ -70,6 +72,11 @@ public class OrderMonitorService extends AccessibilityService {
     private final StringBuilder textBuilder = new StringBuilder();
     private final List<Integer> charTops = new ArrayList<>();
     private String selectedTab;
+    private boolean hasGrabButton;
+    private boolean hasRefreshButton;
+    private boolean hasTaskMarker;
+    private boolean hasTimeWindow;
+    private boolean hasDistanceKm;
     private VoiceGrabController voiceGrabController;
 
     private volatile long lastAlertAt;
@@ -206,9 +213,8 @@ public class OrderMonitorService extends AccessibilityService {
             if (root == null) return;
             CharSequence pkg = root.getPackageName();
             if (pkg == null || !isTargetApp(pkg.toString())) return;
-            String pageTab = detectSelectedTabFrom(root, 0);
-            if (!ACTIVE_TAB.equals(pageTab)) {
-                Log.d(TAG, "语音抢单跳过: 当前tab=" + pageTab);
+            if (!hasGrabButtonNode(root)) {
+                Log.d(TAG, "语音抢单跳过: 屏幕上没有抢单按钮");
                 return;
             }
             if (clickFirstGrab(root)) {
@@ -217,6 +223,23 @@ public class OrderMonitorService extends AccessibilityService {
         } catch (Exception e) {
             Log.d(TAG, "语音抢单失败: " + e);
         }
+    }
+
+    private boolean hasGrabButtonNode(AccessibilityNodeInfo root) {
+        List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText("抢单");
+        if (nodes == null || nodes.isEmpty()) {
+            nodes = root.findAccessibilityNodeInfosByText("抢");
+        }
+        if (nodes == null) return false;
+        for (AccessibilityNodeInfo node : nodes) {
+            if (node == null) continue;
+            CharSequence t = node.getText();
+            if (t != null) {
+                String s = t.toString().trim();
+                if (s.equals("抢单") || s.equals("抢")) return true;
+            }
+        }
+        return false;
     }
 
     private boolean clickFirstGrab(AccessibilityNodeInfo root) {
@@ -294,11 +317,18 @@ public class OrderMonitorService extends AccessibilityService {
             return;
         }
         selectedTab = null;
+        hasGrabButton = false;
+        hasRefreshButton = false;
+        hasTaskMarker = false;
+        hasTimeWindow = false;
+        hasDistanceKm = false;
         textBuilder.setLength(0);
         charTops.clear();
         collect(root, 0);
-        if (!ACTIVE_TAB.equals(selectedTab)) {
-            pollLog(selectedTab == null ? "跳过: 未确认处于待抢单页" : "跳过非待抢单页: " + selectedTab);
+        if (!isGrabPage()) {
+            String reason = selectedTab == null ? "未识别到待抢单页" : "当前页签: " + selectedTab;
+            if (hasTaskMarker) reason += " (任务页)";
+            pollLog("跳过: " + reason);
             return;
         }
         String text = textBuilder.toString();
@@ -311,6 +341,17 @@ public class OrderMonitorService extends AccessibilityService {
         updateScreenChange(text);
         onActiveOrderList = true;
         executor.execute(() -> handleText(text, tops));
+    }
+
+    /** 判定当前是否为「待抢单」列表页：优先看底部选中页签，其次按页面内容识别。 */
+    private boolean isGrabPage() {
+        if (ACTIVE_TAB.equals(selectedTab)) return true;
+        if (hasGrabButton) return true;
+        // 部分页面只有「刷新订单」按钮（如空列表），只要不是已接单任务页，也按待抢单页处理。
+        if (hasRefreshButton && !hasTaskMarker) return true;
+        // 订单列表特征：同时出现「x分钟内送达」和「km 距离」，且不是任务页。
+        if (hasTimeWindow && hasDistanceKm && !hasTaskMarker) return true;
+        return false;
     }
 
     private void updateScreenChange(String text) {
@@ -384,12 +425,34 @@ public class OrderMonitorService extends AccessibilityService {
 
     private void appendNodeText(CharSequence text, AccessibilityNodeInfo node) {
         if (text == null || text.length() == 0) return;
+        noteContentMarkers(text);
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
         for (int i = 0; i < text.length() + 1; i++) {
             charTops.add(bounds.top);
         }
         textBuilder.append(text).append(' ');
+    }
+
+    /** 根据页面文字标记当前页面类型，避免依赖不可靠的 tab 选中状态。 */
+    private void noteContentMarkers(CharSequence text) {
+        String s = text.toString().trim();
+        if (s.equals("抢单") || s.equals("抢") || s.equals("接受转单")) {
+            hasGrabButton = true;
+            return;
+        }
+        if (s.contains("刷新订单")) {
+            hasRefreshButton = true;
+            return;
+        }
+        if (s.contains("分钟内")) hasTimeWindow = true;
+        if (s.contains("km")) hasDistanceKm = true;
+        for (String marker : TASK_MARKERS) {
+            if (s.contains(marker)) {
+                hasTaskMarker = true;
+                return;
+            }
+        }
     }
 
     /** 识别底部tab栏当前选中的页签，只有「待抢单」页才参与解析。 */
