@@ -75,12 +75,17 @@ public class OrderMonitorService extends AccessibilityService {
 
     private final StringBuilder textBuilder = new StringBuilder();
     private final List<Integer> charTops = new ArrayList<>();
+    private final List<Rect> tabBarCandidates = new ArrayList<>();
     private String selectedTab;
     private boolean hasGrabButton;
     private boolean hasRefreshButton;
     private boolean hasTaskMarker;
     private boolean hasTimeWindow;
     private boolean hasDistanceKm;
+    /** 记住当前在哪个 tab（0=待抢单 1=待取货 2=待送达，按蜂鸟底部tab从左到右）。 */
+    private int lastTabPosition = -1;
+    private int tabBarTop = -1;
+    private int tabBarBottom = -1;
     private VoiceGrabController voiceGrabController;
 
     private volatile long lastAlertAt;
@@ -206,7 +211,7 @@ public class OrderMonitorService extends AccessibilityService {
         voiceGrabController.start();
     }
 
-    /** 语音触发自动抢单：只在明确处于待抢单页时，点击第一个可点击的抢单按钮。 */
+    /** 语音触发自动抢单：蜂鸟为「右滑抢单」，找到首张订单卡片并向右滑动。 */
     public void grabFirstOrder() {
         SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
         if (!prefs.getBoolean(MainActivity.KEY_STARTED, false)) return;
@@ -219,15 +224,71 @@ public class OrderMonitorService extends AccessibilityService {
             CharSequence pkg = root.getPackageName();
             if (pkg == null || !isTargetApp(pkg.toString())) return;
             if (!hasGrabButtonNode(root)) {
-                Log.d(TAG, "语音抢单跳过: 屏幕上没有抢单按钮");
+                Log.d(TAG, "语音抢单跳过: 屏幕上没有可抢订单");
                 return;
             }
-            if (clickFirstGrab(root)) {
-                Log.d(TAG, "语音抢单: 已点击抢单按钮");
+            if (swipeRightToGrab(root)) {
+                Log.d(TAG, "语音抢单: 已右滑抢单");
+            } else if (clickFirstGrab(root)) {
+                Log.d(TAG, "语音抢单: 右滑失败，已改点按钮");
+            } else {
+                Log.d(TAG, "语音抢单: 右滑和点击均失败");
             }
         } catch (Exception e) {
             Log.d(TAG, "语音抢单失败: " + e);
         }
+    }
+
+    /** 找到第一个「抢单/接受转单」按钮所在的文字节点。 */
+    private AccessibilityNodeInfo findGrabNode(AccessibilityNodeInfo root) {
+        List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText("抢单");
+        if (nodes == null || nodes.isEmpty()) {
+            nodes = root.findAccessibilityNodeInfosByText("接受转单");
+        }
+        if (nodes == null) return null;
+        for (AccessibilityNodeInfo node : nodes) {
+            if (node == null) continue;
+            CharSequence t = node.getText();
+            if (t != null) {
+                String s = t.toString().trim();
+                if (s.equals("抢单") || s.equals("接受转单") || s.equals("抢")) return node;
+            }
+        }
+        return null;
+    }
+
+    /** 蜂鸟为「右滑抢单」：在首单卡片/按钮行上从左侧向右滑动。 */
+    private boolean swipeRightToGrab(AccessibilityNodeInfo root) {
+        AccessibilityNodeInfo node = findGrabNode(root);
+        if (node == null) return false;
+        Rect rect = new Rect();
+        node.getBoundsInScreen(rect);
+        AccessibilityNodeInfo current = node;
+        // 向上找到可点击的卡片/按钮行，扩大滑动区域
+        for (int i = 0; current != null && i < 6; i++) {
+            if (current.isClickable()) {
+                current.getBoundsInScreen(rect);
+                break;
+            }
+            current = current.getParent();
+        }
+        int width = rect.width();
+        int height = rect.height();
+        if (width <= 0 || height <= 0) return false;
+        Random random = new Random();
+        float startX = rect.left + width * 0.12f;
+        float endX = rect.right - width * 0.08f;
+        float y = rect.top + height * (0.30f + random.nextFloat() * 0.40f);
+        long duration = 180L + random.nextInt(121);
+        Path path = new Path();
+        path.moveTo(startX, y);
+        path.lineTo(endX, y);
+        GestureDescription gesture = new GestureDescription.Builder()
+                .addStroke(new GestureDescription.StrokeDescription(path, 0, duration))
+                .build();
+        boolean dispatched = dispatchGesture(gesture, null, null);
+        Log.d(TAG, "语音右滑抢单: " + (dispatched ? "已发送" : "发送失败"));
+        return dispatched;
     }
 
     private boolean hasGrabButtonNode(AccessibilityNodeInfo root) {
@@ -241,7 +302,7 @@ public class OrderMonitorService extends AccessibilityService {
             CharSequence t = node.getText();
             if (t != null) {
                 String s = t.toString().trim();
-                if (s.equals("抢单") || s.equals("抢")) return true;
+                if (s.equals("抢单") || s.equals("抢") || s.equals("接受转单")) return true;
             }
         }
         return false;
@@ -296,6 +357,17 @@ public class OrderMonitorService extends AccessibilityService {
         } else if (eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_END) {
             userTouching = false;
             lastUserTouchAt = System.currentTimeMillis();
+        } else if (eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            AccessibilityNodeInfo src = event.getSource();
+            if (src != null) {
+                Rect r = new Rect();
+                src.getBoundsInScreen(r);
+                int pos = tabPositionOf(r);
+                if (pos >= 0) {
+                    lastTabPosition = pos;
+                    Log.d(TAG, "点击tab位置: " + pos);
+                }
+            }
         }
         CharSequence pkgName = event.getPackageName();
         if (pkgName == null) return;
@@ -327,9 +399,11 @@ public class OrderMonitorService extends AccessibilityService {
         hasTaskMarker = false;
         hasTimeWindow = false;
         hasDistanceKm = false;
+        tabBarCandidates.clear();
         textBuilder.setLength(0);
         charTops.clear();
         collect(root, 0);
+        resolveTabBar();
         if (!isGrabPage()) {
             String reason = selectedTab == null ? "未识别到待抢单页" : "当前页签: " + selectedTab;
             if (hasTaskMarker) reason += " (任务页)";
@@ -350,13 +424,66 @@ public class OrderMonitorService extends AccessibilityService {
 
     /** 判定当前是否为「待抢单」列表页：优先看底部选中页签，其次按页面内容识别。 */
     private boolean isGrabPage() {
-        if (ACTIVE_TAB.equals(selectedTab)) return true;
-        if (hasGrabButton) return true;
-        // 部分页面只有「刷新订单」按钮（如空列表），只要不是已接单任务页，也按待抢单页处理。
-        if (hasRefreshButton && !hasTaskMarker) return true;
+        if (ACTIVE_TAB.equals(selectedTab)) {
+            lastTabPosition = 0;
+            return true;
+        }
+        if (hasGrabButton) {
+            lastTabPosition = 0;
+            return true;
+        }
         // 订单列表特征：同时出现「x分钟内送达」和「km 距离」，且不是任务页。
-        if (hasTimeWindow && hasDistanceKm && !hasTaskMarker) return true;
+        if (hasTimeWindow && hasDistanceKm && !hasTaskMarker) {
+            lastTabPosition = 0;
+            return true;
+        }
+        // 只有「刷新订单」按钮的空列表页：只有确认在待抢单 tab 才刷新，
+        // 待取货/待送达页同样有这个按钮，不能只凭按钮判断。
+        if (hasRefreshButton && !hasTaskMarker && lastTabPosition == 0) return true;
+        if (hasTaskMarker && lastTabPosition != 0) lastTabPosition = 1;
         return false;
+    }
+
+    /** 从控件树里找底部 tab 栏的三等分节点，记住它的上下边界。 */
+    private void resolveTabBar() {
+        tabBarTop = -1;
+        tabBarBottom = -1;
+        if (tabBarCandidates.size() < 3) return;
+        Rect best = null;
+        int bestCount = 0;
+        for (Rect a : tabBarCandidates) {
+            Rect group = null;
+            int count = 0;
+            for (Rect b : tabBarCandidates) {
+                if (Math.abs(a.top - b.top) <= 20) {
+                    count++;
+                    if (group == null) group = new Rect(a);
+                    group.union(b);
+                }
+            }
+            if (count > bestCount) {
+                bestCount = count;
+                best = group;
+            }
+        }
+        if (best != null && bestCount >= 3) {
+            tabBarTop = best.top;
+            tabBarBottom = best.bottom;
+            Log.d(TAG, "tab栏范围: top=" + tabBarTop + " bottom=" + tabBarBottom);
+        }
+    }
+
+    /** 根据点击位置判断点的是第几个 tab。 */
+    private int tabPositionOf(Rect r) {
+        if (tabBarTop < 0 || r == null) return -1;
+        int cy = r.centerY();
+        if (cy < tabBarTop - 10 || cy > tabBarBottom + 10) return -1;
+        int cx = r.centerX();
+        int w = getResources().getDisplayMetrics().widthPixels;
+        if (w <= 0) return -1;
+        if (cx < w / 3) return 0;
+        if (cx < w * 2 / 3) return 1;
+        return 2;
     }
 
     private void updateScreenChange(String text) {
@@ -500,6 +627,14 @@ public class OrderMonitorService extends AccessibilityService {
     private void collect(AccessibilityNodeInfo node, int depth) {
         if (node == null || depth > MAX_DEPTH) return;
         detectTab(node);
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        int w = getResources().getDisplayMetrics().widthPixels;
+        // 底部 tab 栏特征：可点击、高度 50~180、宽度不小于屏宽1/4、位于屏幕上段。
+        if (node.isClickable() && r.height() >= 50 && r.height() <= 180
+                && r.width() >= w / 4 && r.top >= 150 && r.top <= 450) {
+            tabBarCandidates.add(new Rect(r));
+        }
         CharSequence nodeText = node.getText();
         CharSequence nodeDesc = node.getContentDescription();
         // 即使文本已超长，也要继续识别tab，避免任务页因文字过长丢失底部栏信息。
