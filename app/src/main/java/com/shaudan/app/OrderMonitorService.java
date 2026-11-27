@@ -27,8 +27,10 @@ import androidx.core.app.ServiceCompat;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadLocalRandom;
 
 public class OrderMonitorService extends AccessibilityService {
 
@@ -39,7 +41,9 @@ public class OrderMonitorService extends AccessibilityService {
     private static final int MAX_TEXT_LENGTH = 8000;
     private static final int MAX_DEPTH = 30;
     private static final long POLL_INTERVAL_MS = 1_500;
-    private static final long REFRESH_INTERVAL_MS = 5_000;
+    /** 自动刷新间隔随机 4~20 秒，避免固定频率触发风控。 */
+    private static final long MIN_REFRESH_INTERVAL_MS = 4_000;
+    private static final long REFRESH_INTERVAL_RANDOM_MS = 16_000;
     /** 有新订单提醒后，暂停自动刷新这么久，把屏幕留给用户点抢单。 */
     private static final long AUTO_REFRESH_PAUSE_AFTER_ALERT_MS = 10_000;
     /** 屏幕内容刚变化时先不刷新，等它稳定下来。 */
@@ -81,6 +85,7 @@ public class OrderMonitorService extends AccessibilityService {
 
     private volatile long lastAlertAt;
     private volatile long lastRefreshAt;
+    private volatile long nextRefreshAt;
     private volatile long lastScreenChangedAt;
     private volatile long lastUserTouchAt;
     private volatile long lastGrabClickAt;
@@ -372,9 +377,16 @@ public class OrderMonitorService extends AccessibilityService {
         if (now - lastUserTouchAt < USER_TOUCH_COOLDOWN_MS) return;
         if (now - lastAlertAt < AUTO_REFRESH_PAUSE_AFTER_ALERT_MS) return;
         if (now - lastScreenChangedAt < STABLE_BEFORE_REFRESH_MS) return;
-        if (now - lastRefreshAt < REFRESH_INTERVAL_MS) return;
+        if (nextRefreshAt == 0L) nextRefreshAt = now + randomRefreshDelay();
+        if (now < nextRefreshAt) return;
+        nextRefreshAt = now + randomRefreshDelay();
         lastRefreshAt = now;
         performPullRefresh();
+    }
+
+    /** 每次刷新间隔随机 4~20 秒。 */
+    private long randomRefreshDelay() {
+        return MIN_REFRESH_INTERVAL_MS + ThreadLocalRandom.current().nextLong(REFRESH_INTERVAL_RANDOM_MS + 1);
     }
 
     /** 优先点击蜂鸟页面底部的「刷新订单」按钮；找不到按钮时再退回下拉刷新手势。 */
@@ -384,16 +396,22 @@ public class OrderMonitorService extends AccessibilityService {
             DisplayMetrics metrics = getResources().getDisplayMetrics();
             int width = metrics.widthPixels;
             int height = metrics.heightPixels;
-            float startY = height * 0.26f;
-            float endY = height * 0.76f;
+            Random random = new Random();
+            // 每次随机落点、轨迹和时长，模拟真人下拉，降低风控识别。
+            float startY = height * (0.20f + random.nextFloat() * 0.08f);
+            float endY = height * (0.70f + random.nextFloat() * 0.10f);
+            float centerX = width * (0.45f + random.nextFloat() * 0.10f);
+            float midY = (startY + endY) / 2.0f;
+            float driftX = width * (random.nextFloat() * 0.10f - 0.05f);
+            long duration = 180L + random.nextInt(181);
             Path path = new Path();
-            path.moveTo(width / 2.0f, startY);
-            path.lineTo(width / 2.0f, endY);
+            path.moveTo(centerX, startY);
+            path.cubicTo(centerX + driftX, midY, centerX - driftX, midY, centerX, endY);
             GestureDescription gesture = new GestureDescription.Builder()
-                    .addStroke(new GestureDescription.StrokeDescription(path, 0, 220))
+                    .addStroke(new GestureDescription.StrokeDescription(path, 0, duration))
                     .build();
             boolean dispatched = dispatchGesture(gesture, null, null);
-            Log.d(TAG, "自动下拉刷新: " + (dispatched ? "已发送" : "发送失败"));
+            Log.d(TAG, "自动下拉刷新: " + (dispatched ? "已发送" : "发送失败") + " 时长" + duration + "ms");
         } catch (Exception e) {
             Log.d(TAG, "自动下拉刷新失败: " + e);
         }
