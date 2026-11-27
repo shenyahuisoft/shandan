@@ -76,6 +76,8 @@ public class OrderMonitorService extends AccessibilityService {
     private final StringBuilder textBuilder = new StringBuilder();
     private final List<Integer> charTops = new ArrayList<>();
     private final List<Rect> tabBarCandidates = new ArrayList<>();
+    /** 选中 tab 的下划指示条候选。 */
+    private final List<Rect> tabIndicatorCandidates = new ArrayList<>();
     private String selectedTab;
     private boolean hasGrabButton;
     private boolean hasRefreshButton;
@@ -357,6 +359,20 @@ public class OrderMonitorService extends AccessibilityService {
         } else if (eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_END) {
             userTouching = false;
             lastUserTouchAt = System.currentTimeMillis();
+        } else if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            // 横滑切换 tab（ViewPager 滚动）时按 scrollX 判断当前页，不依赖点击事件。
+            AccessibilityNodeInfo src = event.getSource();
+            if (src != null && src.isScrollable()) {
+                int sx = event.getScrollX();
+                int w = getResources().getDisplayMetrics().widthPixels;
+                if (w > 0 && sx > 0) {
+                    int page = Math.round((float) sx / w);
+                    if (page >= 0 && page <= 2) {
+                        lastTabPosition = page;
+                        Log.d(TAG, "滑动tab位置: " + page);
+                    }
+                }
+            }
         } else if (eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             AccessibilityNodeInfo src = event.getSource();
             if (src != null) {
@@ -400,6 +416,7 @@ public class OrderMonitorService extends AccessibilityService {
         hasTimeWindow = false;
         hasDistanceKm = false;
         tabBarCandidates.clear();
+        tabIndicatorCandidates.clear();
         textBuilder.setLength(0);
         charTops.clear();
         collect(root, 0);
@@ -446,10 +463,8 @@ public class OrderMonitorService extends AccessibilityService {
             lastTabPosition = 0;
             return true;
         }
-        if (hasTimeWindow && hasDistanceKm) {
-            lastTabPosition = 0;
-            return true;
-        }
+        // 不靠「x分钟内送达+km」猜页面：待取货/待送达的任务卡片同样有这两样，
+        // 位置未知时宁可先不刷新，等指示条/点击/滑动把 tab 位置确定下来。
         return false;
     }
 
@@ -479,6 +494,20 @@ public class OrderMonitorService extends AccessibilityService {
             tabBarTop = best.top;
             tabBarBottom = best.bottom;
             Log.d(TAG, "tab栏范围: top=" + tabBarTop + " bottom=" + tabBarBottom);
+            // 用选中指示条确定当前 tab：指示条贴在 tab 栏底边，中心在左/中/右三等分。
+            int w = getResources().getDisplayMetrics().widthPixels;
+            for (Rect c : tabIndicatorCandidates) {
+                if (c.bottom >= tabBarBottom - 8 && c.bottom <= tabBarBottom + 14
+                        && c.centerX() >= 0 && c.centerX() <= w) {
+                    int pos = c.centerX() < w / 3 ? 0
+                            : c.centerX() < w * 2 / 3 ? 1 : 2;
+                    if (pos != lastTabPosition) {
+                        Log.d(TAG, "tab指示条位置: " + pos);
+                    }
+                    lastTabPosition = pos;
+                    break;
+                }
+            }
         }
     }
 
@@ -643,6 +672,11 @@ public class OrderMonitorService extends AccessibilityService {
         if (node.isClickable() && r.height() >= 50 && r.height() <= 180
                 && r.width() >= w / 4 && r.top >= 150 && r.top <= 450) {
             tabBarCandidates.add(new Rect(r));
+        } else if (!node.isClickable() && r.height() >= 4 && r.height() <= 24
+                && r.width() >= 40 && r.width() <= 500
+                && r.top >= 150 && r.top <= 450) {
+            // 选中 tab 的下划指示条：非可点击的小横条，随当前 tab 移动。
+            tabIndicatorCandidates.add(new Rect(r));
         }
         CharSequence nodeText = node.getText();
         CharSequence nodeDesc = node.getContentDescription();
