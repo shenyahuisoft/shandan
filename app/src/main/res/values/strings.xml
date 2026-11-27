@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">闪单</string>
+    <string name="a11y_description">读取蜂鸟众包抢单列表文字，新订单符合距离条件时立即提醒。只读取屏幕，不模拟任何点击。</string>
+</resources>

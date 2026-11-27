@@ -1,0 +1,516 @@
+package com.shaudan.app;
+
+import android.Manifest;
+import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
+import android.app.AlarmManager;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.graphics.Rect;
+import android.graphics.Path;
+import android.content.Intent;
+import android.util.Log;
+import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.ServiceInfo;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.DisplayMetrics;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.ServiceCompat;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class OrderMonitorService extends AccessibilityService {
+
+    private static final String TAG = "Shaudan";
+    public static volatile OrderMonitorService instance;
+    private static final long DEBOUNCE_MS = 80;
+    private static final long MIN_ALERT_INTERVAL_MS = 3_000;
+    private static final int MAX_TEXT_LENGTH = 8000;
+    private static final int MAX_DEPTH = 30;
+    private static final long POLL_INTERVAL_MS = 1_500;
+    private static final long REFRESH_INTERVAL_MS = 5_000;
+    /** 有新订单提醒后，暂停自动刷新这么久，把屏幕留给用户点抢单。 */
+    private static final long AUTO_REFRESH_PAUSE_AFTER_ALERT_MS = 10_000;
+    /** 屏幕内容刚变化时先不刷新，等它稳定下来。 */
+    private static final long STABLE_BEFORE_REFRESH_MS = 1_200;
+    /** 手指离开屏幕后，再等这么久才允许自动刷新。 */
+    private static final long USER_TOUCH_COOLDOWN_MS = 2_000;
+    private static final String ACTIVE_TAB = "待抢单";
+    private static final String[] TAB_LABELS = {"待抢单", "待取货", "待送达", "已送达", "已取消", "全部"};
+    /** 地址达到这个楼层及以上时，在提醒中特别标注步梯高楼层。 */
+    private static final int STAIR_FLOOR_ALERT = 6;
+    private static final int FOREGROUND_NOTIFICATION_ID = 1002;
+    private static final int WATCHDOG_REQUEST_CODE = 1003;
+    private static final long WATCHDOG_INTERVAL_MS = 15 * 60 * 1000L;
+    private static final String CHANNEL_MONITOR = "monitor_status";
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final Runnable pendingCheck = this::processScreen;
+    private final Runnable periodicScan = new Runnable() {
+        @Override
+        public void run() {
+            processScreen();
+            maybeAutoRefresh();
+            mainHandler.postDelayed(this, POLL_INTERVAL_MS);
+        }
+    };
+
+    private final StringBuilder textBuilder = new StringBuilder();
+    private final List<Integer> charTops = new ArrayList<>();
+    private String selectedTab;
+    private VoiceGrabController voiceGrabController;
+
+    private volatile long lastAlertAt;
+    private volatile long lastRefreshAt;
+    private volatile long lastScreenChangedAt;
+    private volatile long lastUserTouchAt;
+    private volatile long lastGrabClickAt;
+    private volatile boolean userTouching;
+    private volatile boolean onActiveOrderList;
+    private String lastTopSignature;
+    private String lastScreenFingerprint;
+    private boolean baselineReady;
+    public static volatile boolean baselineDirty;
+    private String lastPollState;
+
+    private void pollLog(String state) {
+        if (state.equals(lastPollState)) return;
+        lastPollState = state;
+        Log.d(TAG, state);
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        instance = this;
+        mainHandler.postDelayed(periodicScan, POLL_INTERVAL_MS);
+    }
+
+    @Override
+    public void onServiceConnected() {
+        super.onServiceConnected();
+        startMonitorForeground();
+        FloatingStatus.show(this);
+        scheduleWatchdog();
+        applyVoiceGrabState(getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
+                .getBoolean(MainActivity.KEY_VOICE_GRAB, MainActivity.DEFAULT_VOICE_GRAB));
+    }
+
+    /** 前台服务 + 常驻低优先级通知，避免小米等 ROM 杀掉后台监控进程。 */
+    private void startMonitorForeground() {
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (Build.VERSION.SDK_INT >= 26 && nm != null
+                    && nm.getNotificationChannel(CHANNEL_MONITOR) == null) {
+                NotificationChannel channel = new NotificationChannel(CHANNEL_MONITOR, "监控保活",
+                        NotificationManager.IMPORTANCE_MIN);
+                channel.setDescription("保持闪单监控后台运行");
+                channel.setShowBadge(false);
+                nm.createNotificationChannel(channel);
+            }
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_MONITOR)
+                    .setSmallIcon(R.drawable.ic_launcher)
+                    .setContentTitle("闪单监控运行中")
+                    .setContentText("保持后台运行，请勿强制停止")
+                    .setOngoing(true)
+                    .setPriority(NotificationCompat.PRIORITY_MIN);
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(FOREGROUND_NOTIFICATION_ID, builder.build(),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(FOREGROUND_NOTIFICATION_ID, builder.build());
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "前台服务启动失败: " + e);
+        }
+    }
+
+    private void scheduleWatchdog() {
+        try {
+            AlarmManager am = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (am == null) return;
+            PendingIntent pi = PendingIntent.getBroadcast(this, WATCHDOG_REQUEST_CODE,
+                    new Intent(this, MonitorWatchdogReceiver.class),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            am.setInexactRepeating(AlarmManager.RTC_WAKEUP,
+                    System.currentTimeMillis() + WATCHDOG_INTERVAL_MS,
+                    WATCHDOG_INTERVAL_MS, pi);
+        } catch (Exception e) {
+            Log.d(TAG, "看门狗设置失败: " + e);
+        }
+    }
+
+    private void cancelWatchdog() {
+        try {
+            AlarmManager am = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (am == null) return;
+            PendingIntent pi = PendingIntent.getBroadcast(this, WATCHDOG_REQUEST_CODE,
+                    new Intent(this, MonitorWatchdogReceiver.class),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            am.cancel(pi);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 看门狗探活入口：确保扫描定时器在跑。 */
+    public void ensureScanAlive() {
+        mainHandler.removeCallbacks(periodicScan);
+        mainHandler.postDelayed(periodicScan, POLL_INTERVAL_MS);
+        Log.d(TAG, "看门狗: 扫描定时器已重新挂载");
+    }
+
+    /** 由 MainActivity 调用，开启或关闭语音抢单。 */
+    public void setVoiceGrabEnabled(boolean enabled) {
+        getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
+                .edit().putBoolean(MainActivity.KEY_VOICE_GRAB, enabled).apply();
+        applyVoiceGrabState(enabled);
+    }
+
+    private void applyVoiceGrabState(boolean enabled) {
+        if (!enabled) {
+            if (voiceGrabController != null) voiceGrabController.stop();
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            Log.d(TAG, "缺少麦克风权限，语音抢单未启动");
+            return;
+        }
+        if (voiceGrabController == null) {
+            voiceGrabController = new VoiceGrabController(this, this::grabFirstOrder);
+        }
+        voiceGrabController.start();
+    }
+
+    /** 语音触发自动抢单：只在明确处于待抢单页时，点击第一个可点击的抢单按钮。 */
+    public void grabFirstOrder() {
+        SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        if (!prefs.getBoolean(MainActivity.KEY_STARTED, false)) return;
+        long now = System.currentTimeMillis();
+        if (now - lastGrabClickAt < 2_000L) return;
+        lastGrabClickAt = now;
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) return;
+            CharSequence pkg = root.getPackageName();
+            if (pkg == null || !isTargetApp(pkg.toString())) return;
+            String pageTab = detectSelectedTabFrom(root, 0);
+            if (!ACTIVE_TAB.equals(pageTab)) {
+                Log.d(TAG, "语音抢单跳过: 当前tab=" + pageTab);
+                return;
+            }
+            if (clickFirstGrab(root)) {
+                Log.d(TAG, "语音抢单: 已点击抢单按钮");
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "语音抢单失败: " + e);
+        }
+    }
+
+    private boolean clickFirstGrab(AccessibilityNodeInfo root) {
+        List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText("抢单");
+        if (nodes == null || nodes.isEmpty()) {
+            nodes = root.findAccessibilityNodeInfosByText("抢");
+        }
+        for (AccessibilityNodeInfo node : nodes) {
+            if (node == null) continue;
+            AccessibilityNodeInfo current = node;
+            for (int i = 0; current != null && i < 6; i++) {
+                if (current.isClickable()) {
+                    return current.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                }
+                current = current.getParent();
+            }
+        }
+        return false;
+    }
+
+    private String detectSelectedTabFrom(AccessibilityNodeInfo node, int depth) {
+        if (node == null || depth > MAX_DEPTH) return null;
+        String label = matchTabLabel(node.getText());
+        if (label == null) label = matchTabLabel(node.getContentDescription());
+        if (label != null && isSelectedUpwards(node)) return label;
+        for (int i = 0; i < node.getChildCount(); i++) {
+            String found = detectSelectedTabFrom(node.getChild(i), depth + 1);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private boolean isSelectedUpwards(AccessibilityNodeInfo node) {
+        AccessibilityNodeInfo current = node;
+        for (int i = 0; current != null && i < 8; i++) {
+            if (current.isSelected()) return true;
+            current = current.getParent();
+        }
+        return false;
+    }
+
+    @Override
+    public void onAccessibilityEvent(AccessibilityEvent event) {
+        if (event == null) return;
+        int eventType = event.getEventType();
+        if (eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) {
+            userTouching = true;
+            lastUserTouchAt = System.currentTimeMillis();
+        } else if (eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_END) {
+            userTouching = false;
+            lastUserTouchAt = System.currentTimeMillis();
+        }
+        CharSequence pkgName = event.getPackageName();
+        if (pkgName == null) return;
+        Log.d(TAG, "收到事件: " + pkgName);
+        if (!isTargetApp(pkgName.toString())) return;
+        mainHandler.removeCallbacks(pendingCheck);
+        mainHandler.postDelayed(pendingCheck, DEBOUNCE_MS);
+    }
+
+    private void processScreen() {
+        onActiveOrderList = false;
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) {
+            pollLog("轮询: root为空");
+            return;
+        }
+        CharSequence rootPkg = root.getPackageName();
+        if (rootPkg == null) {
+            pollLog("轮询: 前台包名为空");
+            return;
+        }
+        if (!isTargetApp(rootPkg.toString())) {
+            pollLog("轮询跳过: 前台=" + rootPkg);
+            return;
+        }
+        selectedTab = null;
+        textBuilder.setLength(0);
+        charTops.clear();
+        collect(root, 0);
+        if (!ACTIVE_TAB.equals(selectedTab)) {
+            pollLog(selectedTab == null ? "跳过: 未确认处于待抢单页" : "跳过非待抢单页: " + selectedTab);
+            return;
+        }
+        String text = textBuilder.toString();
+        if (text.isEmpty()) {
+            pollLog("轮询: 蜂鸟屏幕文字为空");
+            return;
+        }
+        Log.d(TAG, "屏幕文字(" + text.length() + "字): " + text.substring(0, Math.min(text.length(), 300)));
+        List<Integer> tops = new ArrayList<>(charTops);
+        updateScreenChange(text);
+        onActiveOrderList = true;
+        executor.execute(() -> handleText(text, tops));
+    }
+
+    private void updateScreenChange(String text) {
+        String fingerprint = text.substring(0, Math.min(text.length(), 200));
+        if (!fingerprint.equals(lastScreenFingerprint)) {
+            lastScreenFingerprint = fingerprint;
+            lastScreenChangedAt = System.currentTimeMillis();
+        }
+    }
+
+    private void maybeAutoRefresh() {
+        if (!onActiveOrderList) return;
+        SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        if (!prefs.getBoolean(MainActivity.KEY_STARTED, false)) return;
+        if (!prefs.getBoolean(MainActivity.KEY_AUTO_REFRESH, MainActivity.DEFAULT_AUTO_REFRESH)) return;
+        long now = System.currentTimeMillis();
+        if (userTouching) return;
+        if (now - lastUserTouchAt < USER_TOUCH_COOLDOWN_MS) return;
+        if (now - lastAlertAt < AUTO_REFRESH_PAUSE_AFTER_ALERT_MS) return;
+        if (now - lastScreenChangedAt < STABLE_BEFORE_REFRESH_MS) return;
+        if (now - lastRefreshAt < REFRESH_INTERVAL_MS) return;
+        lastRefreshAt = now;
+        performPullRefresh();
+    }
+
+    /** 优先点击蜂鸟页面底部的「刷新订单」按钮；找不到按钮时再退回下拉刷新手势。 */
+    private void performPullRefresh() {
+        if (clickRefreshOrder()) return;
+        try {
+            DisplayMetrics metrics = getResources().getDisplayMetrics();
+            int width = metrics.widthPixels;
+            int height = metrics.heightPixels;
+            float startY = height * 0.26f;
+            float endY = height * 0.76f;
+            Path path = new Path();
+            path.moveTo(width / 2.0f, startY);
+            path.lineTo(width / 2.0f, endY);
+            GestureDescription gesture = new GestureDescription.Builder()
+                    .addStroke(new GestureDescription.StrokeDescription(path, 0, 220))
+                    .build();
+            boolean dispatched = dispatchGesture(gesture, null, null);
+            Log.d(TAG, "自动下拉刷新: " + (dispatched ? "已发送" : "发送失败"));
+        } catch (Exception e) {
+            Log.d(TAG, "自动下拉刷新失败: " + e);
+        }
+    }
+
+    private boolean clickRefreshOrder() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return false;
+        List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText("刷新订单");
+        boolean found = false;
+        for (AccessibilityNodeInfo node : nodes) {
+            if (node == null) continue;
+            found = true;
+            AccessibilityNodeInfo current = node;
+            for (int i = 0; current != null && i < 6; i++) {
+                if (current.isClickable()) {
+                    boolean clicked = current.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                    Log.d(TAG, "点击刷新订单按钮: " + (clicked ? "成功" : "失败"));
+                    return clicked;
+                }
+                current = current.getParent();
+            }
+        }
+        if (found) {
+            Log.d(TAG, "找到刷新订单节点，但未找到可点击父节点");
+        }
+        return false;
+    }
+
+    private void appendNodeText(CharSequence text, AccessibilityNodeInfo node) {
+        if (text == null || text.length() == 0) return;
+        Rect bounds = new Rect();
+        node.getBoundsInScreen(bounds);
+        for (int i = 0; i < text.length() + 1; i++) {
+            charTops.add(bounds.top);
+        }
+        textBuilder.append(text).append(' ');
+    }
+
+    /** 识别底部tab栏当前选中的页签，只有「待抢单」页才参与解析。 */
+    private void detectTab(AccessibilityNodeInfo node) {
+        String label = matchTabLabel(node.getText());
+        if (label == null) label = matchTabLabel(node.getContentDescription());
+        if (label == null) return;
+        AccessibilityNodeInfo current = node;
+        for (int i = 0; current != null && i < 8; i++) {
+            if (current.isSelected()) {
+                selectedTab = label;
+                return;
+            }
+            current = current.getParent();
+        }
+    }
+
+    private String matchTabLabel(CharSequence text) {
+        if (text == null) return null;
+        String s = text.toString().trim();
+        for (String tab : TAB_LABELS) {
+            if (s.equals(tab) || s.startsWith(tab) || s.contains(tab)) return tab;
+        }
+        return null;
+    }
+
+    private void collect(AccessibilityNodeInfo node, int depth) {
+        if (node == null || depth > MAX_DEPTH) return;
+        detectTab(node);
+        CharSequence nodeText = node.getText();
+        CharSequence nodeDesc = node.getContentDescription();
+        // 即使文本已超长，也要继续识别tab，避免任务页因文字过长丢失底部栏信息。
+        if (textBuilder.length() < MAX_TEXT_LENGTH) {
+            appendNodeText(nodeText, node);
+            appendNodeText(nodeDesc, node);
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            collect(node.getChild(i), depth + 1);
+        }
+    }
+
+    private void handleText(String text, List<Integer> tops) {
+        SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        if (!prefs.getBoolean(MainActivity.KEY_STARTED, false)) return;
+        int[] card = OrderParser.parseFirstCard(text, tops);
+        int floor = OrderParser.parseFloor(text, tops);
+        Log.d(TAG, "楼层解析结果: " + floor);
+        if (card == null) {
+            pollLog("未解析到距离");
+            return;
+        }
+        int priceCents = OrderParser.parsePrice(text, tops);
+        pollLog("首单: 取货" + card[0] + "米 送货" + card[1] + "米 价格" + priceCents + "分");
+        int pickupLimit = prefs.getInt(MainActivity.KEY_PICKUP_THRESHOLD, MainActivity.DEFAULT_PICKUP_THRESHOLD);
+        int deliveryLimit = prefs.getInt(MainActivity.KEY_DELIVERY_THRESHOLD, MainActivity.DEFAULT_DELIVERY_THRESHOLD);
+        int highPriceFen = prefs.getInt(MainActivity.KEY_HIGH_PRICE_THRESHOLD_FEN, MainActivity.DEFAULT_HIGH_PRICE_FEN);
+        if (baselineDirty) {
+            baselineDirty = false;
+            lastTopSignature = null;
+            Log.d(TAG, "阈值已修改，重新评估首单");
+        }
+        if (!baselineReady) {
+            lastTopSignature = signatureOf(card, priceCents);
+            baselineReady = true;
+            Log.d(TAG, "首次扫描，建立基线");
+            return;
+        }
+        String signature = signatureOf(card, priceCents);
+        if (signature.equals(lastTopSignature)) return;
+        boolean withinDelivery = card[1] <= deliveryLimit;
+        if (!withinDelivery) return;
+        boolean withinPickup = card[0] <= pickupLimit;
+        boolean highPrice = priceCents >= 0 && priceCents >= highPriceFen;
+        if (!withinPickup && !highPrice) return;
+        lastTopSignature = signature;
+        long now = System.currentTimeMillis();
+        if (now - lastAlertAt < MIN_ALERT_INTERVAL_MS) return;
+        lastAlertAt = now;
+        boolean highFloor = floor >= STAIR_FLOOR_ALERT;
+        if (highPrice) {
+            Log.d(TAG, "新订单且为高价单，重点提醒: 取货" + card[0] + "米 送货" + card[1] + "米 价格"
+                    + priceCents + "分" + (highFloor ? " 高楼层" + floor + "楼" : ""));
+            AlertSender.sendHighPrice(this, card[0], card[1], priceCents, highFloor ? floor : 0);
+        } else {
+            Log.d(TAG, "新订单且符合条件，触发提醒: 取货" + card[0] + "米 送货" + card[1] + "米"
+                    + (highFloor ? " 高楼层" + floor + "楼" : ""));
+            AlertSender.send(this, card[0], card[1], highFloor ? floor : 0);
+        }
+    }
+
+    private static String signatureOf(int[] card, int priceCents) {
+        return card[0] + "-" + card[1] + "-" + priceCents;
+    }
+
+    @Override
+    public void onDestroy() {
+        super.onDestroy();
+        instance = null;
+        mainHandler.removeCallbacks(pendingCheck);
+        mainHandler.removeCallbacks(periodicScan);
+        cancelWatchdog();
+        if (voiceGrabController != null) {
+            voiceGrabController.stop();
+            voiceGrabController = null;
+        }
+        FloatingStatus.hide(this);
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
+        executor.shutdown();
+    }
+
+    @Override
+    public void onInterrupt() {
+    }
+
+    private boolean isTargetApp(String pkg) {
+        if (pkg.contains("fengniao") || pkg.contains("ele")) return true;
+        try {
+            ApplicationInfo info = getPackageManager().getApplicationInfo(pkg, 0);
+            return String.valueOf(getPackageManager().getApplicationLabel(info)).contains("蜂鸟");
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
+    }
+}
