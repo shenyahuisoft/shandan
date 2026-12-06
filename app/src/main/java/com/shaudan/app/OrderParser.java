@@ -24,8 +24,17 @@ final class OrderParser {
             "(?:¥|￥|CNY|RMB)[ ]*([0-9]{1,5}(?:[.][0-9]{1,2})?)");
     private static final Pattern PRICE_UNIT = Pattern.compile(
             "([0-9]{1,5}(?:[.][0-9]{1,2})?)[ ]*元");
+    /** 送达截止时间：同一订单的稳定标识，如 16:02前。 */
+    private static final Pattern DEADLINE = Pattern.compile("([0-9]{1,2}:[0-9]{2})前");
     /** 明确楼层文字与最上面一张卡的距离文字允许的最大屏幕纵向距离。 */
     private static final int FLOOR_PROXIMITY_PX = 1600;
+    /** 订单卡里的按钮/价格/时间等噪音文字，地址提取时需要剔除。 */
+    private static final Pattern NOISE_TIME = Pattern.compile("\\d+分钟内");
+    private static final Pattern NOISE_DEADLINE = Pattern.compile("\\d{1,2}:\\d{2}前");
+    private static final Pattern NOISE_PRICE = Pattern.compile(
+            "(?:¥|￥)\\s*\\d+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?\\s*元");
+    private static final Pattern NOISE_BUTTON = Pattern.compile(
+            "接受转单|立即抢单|马上抢单|去抢单|抢单");
     /** 通过房号推断楼层时，与最上面一张卡的距离文字允许的最大屏幕纵向距离。 */
     private static final int ROOM_PROXIMITY_PX = 900;
     /** 楼层上限，避免把异常大数字当成楼层。 */
@@ -48,6 +57,47 @@ final class OrderParser {
         List<int[]> entries = distanceEntries(text, charTops);
         if (entries.size() < 2) return null;
         return new int[]{entries.get(0)[0], entries.get(1)[0]};
+    }
+
+    /**
+     * 解析最上面一张卡的取货地址文字和送货地址文字（清洗后）。
+     * 布局为：取货距离 → 取货店名/地址 → 送货距离 → 送货地点。
+     * 返回 {取货地址, 送货地址}；解析不到距离或分段无效时返回 null。
+     */
+    static String[] parseFirstCardAddresses(String text, List<Integer> charTops) {
+        List<int[]> entries = distanceEntries(text, charTops);
+        if (entries.size() < 2) return null;
+        int pickupEnd = entries.get(0)[3];
+        int deliveryStart = entries.get(1)[2];
+        int deliveryEnd = entries.get(1)[3];
+        int cardEnd = text.length();
+        Matcher deadlineMatcher = DEADLINE.matcher(text);
+        int deadlineIndex = 0;
+        while (deadlineMatcher.find()) {
+            if (deadlineIndex == 1) {
+                cardEnd = Math.min(cardEnd, deadlineMatcher.start());
+                break;
+            }
+            deadlineIndex++;
+        }
+        if (entries.size() >= 3) cardEnd = Math.min(cardEnd, entries.get(2)[2]);
+        if (pickupEnd >= deliveryStart || deliveryEnd >= cardEnd) return null;
+        String pickup = cleanAddress(text.substring(pickupEnd, deliveryStart));
+        String delivery = cleanAddress(text.substring(deliveryEnd, cardEnd));
+        if (pickup.isEmpty() || delivery.isEmpty()) return null;
+        return new String[]{pickup, delivery};
+    }
+
+    /** 地址文字清洗：去掉距离、时间窗、截止时间、价格和按钮词，压缩空白。 */
+    private static String cleanAddress(String raw) {
+        if (raw == null) return "";
+        String s = raw;
+        s = s.replaceAll("\\d+(?:\\.\\d+)?\\s*(?:公里|千米|km|KM|米|m)", " ");
+        s = NOISE_TIME.matcher(s).replaceAll(" ");
+        s = NOISE_DEADLINE.matcher(s).replaceAll(" ");
+        s = NOISE_PRICE.matcher(s).replaceAll(" ");
+        s = NOISE_BUTTON.matcher(s).replaceAll(" ");
+        return s.replaceAll("\s+", " ").trim();
     }
 
     /** 解析最上面一张卡的价格，单位为分；没有识别到价格时返回 -1。 */
@@ -94,6 +144,34 @@ final class OrderParser {
             }
         }
         return best;
+    }
+
+    /** 首单稳定指纹：取第一张订单卡上除“取货距离/送货距离/倒计时”外的全部文字
+     * （取货店名、取货地址、送货地址、价格、送达截止时间等）。
+     *  距离和“X分钟内”会随骑手移动与时间变化，不能参与去重。 */
+    static String firstCardFingerprint(String text, List<Integer> charTops) {
+        List<int[]> entries = distanceEntries(text, charTops);
+        if (entries.size() < 2) return "";
+        int cardStart = entries.get(0)[2];
+        int cardEnd = text.length();
+        Matcher deadlineMatcher = DEADLINE.matcher(text);
+        int deadlineIndex = 0;
+        while (deadlineMatcher.find()) {
+            if (deadlineIndex == 0) {
+                cardStart = Math.min(cardStart, deadlineMatcher.start());
+            } else {
+                cardEnd = Math.min(cardEnd, deadlineMatcher.start());
+                break;
+            }
+            deadlineIndex++;
+        }
+        if (entries.size() >= 3) cardEnd = Math.min(cardEnd, entries.get(2)[2]);
+        if (cardEnd <= cardStart) return "";
+        String segment = text.substring(cardStart, cardEnd);
+        segment = segment.replaceAll("\\d+(?:\\.\\d+)?\\s*(?:公里|千米|km|KM|米|m)", " ");
+        segment = segment.replaceAll("\\d+分钟内", " ");
+        segment = segment.replaceAll("\\s+", " ").trim();
+        return segment;
     }
 
     private static int toCents(String raw) {
@@ -181,7 +259,7 @@ final class OrderParser {
             int meters = (int) Math.round(toMeters(matcher.group(1), matcher.group(2)));
             int index = Math.min(matcher.start(), charTops.size() - 1);
             int top = index >= 0 ? charTops.get(index) : Integer.MAX_VALUE;
-            entries.add(new int[]{meters, top});
+            entries.add(new int[]{meters, top, matcher.start(), matcher.end()});
         }
         entries.sort(Comparator.comparingInt(entry -> entry[1]));
         return entries;

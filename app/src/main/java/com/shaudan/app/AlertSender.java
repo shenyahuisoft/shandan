@@ -45,6 +45,25 @@ public final class AlertSender {
         AudioAlertPlayer.start(context.getApplicationContext(), pickup, delivery);
     }
 
+    /** 顺路单提醒：与设置好的希望取货/送货地址比对通过，突出顺路。priceCents 传 -1 表示非高价单。 */
+    public static void sendRoute(Context context, int pickup, int delivery, int floor,
+                                 int priceCents, String routeDetail) {
+        String message = describe(pickup, delivery);
+        if (priceCents >= 0) {
+            message = message + "，价格" + formatPrice(priceCents);
+        }
+        if (routeDetail != null && !routeDetail.isEmpty()) {
+            message = message + "；顺路：" + routeDetail;
+        }
+        String title = priceCents >= 0 ? "💰顺路高价单！" : "🚗顺路单！";
+        if (floor > 0) {
+            message = message + "，⚠️" + floor + "楼步梯（无电梯）";
+            title = "🚗顺路单（高楼层）！";
+        }
+        notify(context, title, message);
+        AudioAlertPlayer.start(context.getApplicationContext(), pickup, delivery);
+    }
+
     private static void notify(Context context, String title, String message) {
         context.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
                 .edit()

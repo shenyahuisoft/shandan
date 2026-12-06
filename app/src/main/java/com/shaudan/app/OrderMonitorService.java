@@ -18,9 +18,11 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.Toast;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.ServiceCompat;
@@ -28,6 +30,7 @@ import androidx.core.app.ServiceCompat;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
@@ -41,9 +44,7 @@ public class OrderMonitorService extends AccessibilityService {
     private static final int MAX_TEXT_LENGTH = 8000;
     private static final int MAX_DEPTH = 30;
     private static final long POLL_INTERVAL_MS = 1_500;
-    /** 自动刷新间隔随机 4~20 秒，避免固定频率触发风控。 */
-    private static final long MIN_REFRESH_INTERVAL_MS = 4_000;
-    private static final long REFRESH_INTERVAL_RANDOM_MS = 16_000;
+    /** 自动刷新间隔随机取值，避免固定频率触发风控；区间在界面设置，默认 4~20 秒。 */
     /** 有新订单提醒后，暂停自动刷新这么久，把屏幕留给用户点抢单。 */
     private static final long AUTO_REFRESH_PAUSE_AFTER_ALERT_MS = 10_000;
     /** 屏幕内容刚变化时先不刷新，等它稳定下来。 */
@@ -98,10 +99,14 @@ public class OrderMonitorService extends AccessibilityService {
     private volatile long lastGrabClickAt;
     private volatile boolean userTouching;
     private volatile boolean onActiveOrderList;
-    private String lastTopSignature;
+    private final List<String> recentOrderFingerprints = new ArrayList<>();
+    private final List<String> recentRouteRejectedFingerprints = new ArrayList<>();
     private String lastScreenFingerprint;
     private boolean baselineReady;
     public static volatile boolean baselineDirty;
+    /** 顺路偏好设置变更（保存/清除）后置为 true，清空顺路过滤去重记录。 */
+    public static volatile boolean routePrefsDirty;
+    private RouteGeocoder routeGeocoder;
     private String lastPollState;
 
     private void pollLog(String state) {
@@ -208,7 +213,22 @@ public class OrderMonitorService extends AccessibilityService {
             return;
         }
         if (voiceGrabController == null) {
-            voiceGrabController = new VoiceGrabController(this, this::grabFirstOrder);
+            voiceGrabController = new VoiceGrabController(this, new VoiceGrabController.Listener() {
+                @Override
+                public void onGrabCommand() {
+                    grabFirstOrder();
+                }
+
+                @Override
+                public void onNavigateCommand() {
+                    clickRunCenter();
+                }
+
+                @Override
+                public void onBackCommand() {
+                    goBack();
+                }
+            });
         }
         voiceGrabController.start();
     }
@@ -216,47 +236,327 @@ public class OrderMonitorService extends AccessibilityService {
     /** 语音触发自动抢单：蜂鸟为「右滑抢单」，找到首张订单卡片并向右滑动。 */
     public void grabFirstOrder() {
         SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
-        if (!prefs.getBoolean(MainActivity.KEY_STARTED, false)) return;
+        Log.d(TAG, "语音抢单触发");
+        if (!prefs.getBoolean(MainActivity.KEY_STARTED, false)) {
+            Log.d(TAG, "语音抢单拦截: 接单未开始");
+            showGrabFeedback("接单未开始，无法抢单");
+            return;
+        }
         long now = System.currentTimeMillis();
-        if (now - lastGrabClickAt < 2_000L) return;
+        if (now - lastGrabClickAt < 2_000L) {
+            Log.d(TAG, "语音抢单拦截: 冷却中");
+            showGrabFeedback("抢单冷却中，请稍等");
+            return;
+        }
         lastGrabClickAt = now;
         try {
             AccessibilityNodeInfo root = getRootInActiveWindow();
-            if (root == null) return;
+            if (root == null) {
+                Log.d(TAG, "语音抢单拦截: root为空");
+                showGrabFeedback("未获取到当前屏幕，请切换到蜂鸟众包");
+                return;
+            }
             CharSequence pkg = root.getPackageName();
-            if (pkg == null || !isTargetApp(pkg.toString())) return;
+            if (pkg == null || !isTargetApp(pkg.toString())) {
+                Log.d(TAG, "语音抢单拦截: 前台=" + pkg);
+                showGrabFeedback("已听到「抢」，但请先打开蜂鸟众包待抢单页");
+                return;
+            }
             if (!hasGrabButtonNode(root)) {
                 Log.d(TAG, "语音抢单跳过: 屏幕上没有可抢订单");
+                showGrabFeedback("当前蜂鸟页面没有可抢订单");
+                return;
+            }
+            if (!withinDistanceRulesForGrab(root)) {
+                Log.d(TAG, "语音抢单跳过: 首单距离超出设置范围");
                 return;
             }
             if (swipeRightToGrab(root)) {
                 Log.d(TAG, "语音抢单: 已右滑抢单");
+                showGrabFeedback("已触发右滑抢单");
             } else if (clickFirstGrab(root)) {
                 Log.d(TAG, "语音抢单: 右滑失败，已改点按钮");
+                showGrabFeedback("已点击抢单按钮");
             } else {
                 Log.d(TAG, "语音抢单: 右滑和点击均失败");
+                showGrabFeedback("抢单失败，请手动处理");
             }
         } catch (Exception e) {
             Log.d(TAG, "语音抢单失败: " + e);
+            showGrabFeedback("抢单异常，请手动处理");
         }
+    }
+
+    /** 语音指令「导航/跑单」：点击蜂鸟列表页上的跑单中心按钮。 */
+    public void clickRunCenter() {
+        Log.d(TAG, "语音指令: 点击跑单中心");
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) {
+                Log.d(TAG, "语音指令拦截: root为空");
+                showGrabFeedback("未获取到当前屏幕，请先打开蜂鸟众包");
+                return;
+            }
+            CharSequence pkg = root.getPackageName();
+            if (pkg == null || !isTargetApp(pkg.toString())) {
+                Log.d(TAG, "语音指令拦截: 前台=" + pkg);
+                showGrabFeedback("已听到「导航/跑单」，请先打开蜂鸟众包列表页");
+                return;
+            }
+            AccessibilityNodeInfo node = findRunCenterNode(root);
+            if (node == null) {
+                // 按钮可能是纯图片节点：跑单中心固定在「刷新订单」左侧，按位置兜底点击
+                if (clickLeftOfRefresh(root)) {
+                    Log.d(TAG, "语音指令: 已点击刷新订单左侧的跑单中心");
+                    showGrabFeedback("已点击跑单中心");
+                    return;
+                }
+                Log.d(TAG, "语音指令跳过: 未找到跑单中心按钮");
+                showGrabFeedback("当前页面没有跑单中心按钮");
+                return;
+            }
+            if (clickNodeUpwards(node)) {
+                Log.d(TAG, "语音指令: 已点击跑单中心");
+                showGrabFeedback("已点击跑单中心");
+            } else {
+                Log.d(TAG, "语音指令: 点击跑单中心失败");
+                showGrabFeedback("点击跑单中心失败，请手动操作");
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "语音指令失败: " + e);
+            showGrabFeedback("跑单中心点击异常，请手动操作");
+        }
+    }
+
+    /** 语音指令「返回/回去」：执行系统返回键回到上一页。 */
+    public void goBack() {
+        Log.d(TAG, "语音指令: 返回上一页");
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) {
+                showGrabFeedback("未获取到当前屏幕");
+                return;
+            }
+            CharSequence pkg = root.getPackageName();
+            if (pkg == null || !isTargetApp(pkg.toString())) {
+                Log.d(TAG, "语音指令拦截: 返回时前台=" + pkg);
+                showGrabFeedback("已听到「返回」，请先打开蜂鸟众包");
+                return;
+            }
+            boolean ok = performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
+            Log.d(TAG, "语音指令: 返回操作 " + (ok ? "成功" : "失败"));
+            showGrabFeedback(ok ? "已返回上一页" : "返回失败，请手动操作");
+        } catch (Exception e) {
+            Log.d(TAG, "语音指令返回失败: " + e);
+            showGrabFeedback("返回异常，请手动操作");
+        }
+    }
+
+    /** 按文本查找「跑单中心」按钮节点，优先完整词，再按「跑单」兜底。 */
+    private AccessibilityNodeInfo findRunCenterNode(AccessibilityNodeInfo root) {
+        String[] keywords = {"跑单中心", "跑单"};
+        for (String keyword : keywords) {
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(keyword);
+            if (nodes == null) continue;
+            for (AccessibilityNodeInfo node : nodes) {
+                if (node == null) continue;
+                CharSequence t = node.getText();
+                CharSequence d = node.getContentDescription();
+                String s = t != null ? t.toString() : (d != null ? d.toString() : "");
+                s = s.trim();
+                if (s.contains("跑单中心") || s.equals("跑单")) return node;
+            }
+        }
+        return null;
+    }
+
+    /** 从文字节点向上找最近的「可点击」节点并触发点击。 */
+    private boolean clickNodeUpwards(AccessibilityNodeInfo node) {
+        AccessibilityNodeInfo current = node;
+        for (int i = 0; current != null && i < 6; i++) {
+            if (current.isClickable()) {
+                return current.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            }
+            current = current.getParent();
+        }
+        return false;
+    }
+
+    /** 跑单中心是图片按钮时按位置兜底：它在底部大按钮（刷新订单/立即上线）的左侧、同一行。 */
+    private boolean clickLeftOfRefresh(AccessibilityNodeInfo root) {
+        AccessibilityNodeInfo refresh = findBottomActionButton(root);
+        if (refresh == null) {
+            Log.d(TAG, "语音指令: 未找到刷新订单/立即上线按钮");
+            return false;
+        }
+        Rect refreshRect = new Rect();
+        refresh.getBoundsInScreen(refreshRect);
+        if (refreshRect.width() <= 0 || refreshRect.height() <= 0) return false;
+
+        // 1) 逐层向上，找刷新订单左侧、同一水平带、且最贴近刷新订单的可点击按钮
+        AccessibilityNodeInfo current = refresh;
+        for (int level = 0; current != null && level < 6; level++) {
+            AccessibilityNodeInfo parent = current.getParent();
+            if (parent == null) break;
+            AccessibilityNodeInfo best = null;
+            int bestRight = -1;
+            for (int i = 0; i < parent.getChildCount(); i++) {
+                AccessibilityNodeInfo child = parent.getChild(i);
+                if (child == null || child == current) continue;
+                Rect r = new Rect();
+                child.getBoundsInScreen(r);
+                if (r.width() <= 0 || r.height() <= 0) continue;
+                if (r.right <= refreshRect.left + 2
+                        && Math.abs(r.centerY() - refreshRect.centerY())
+                        <= Math.max(refreshRect.height() * 2, 200)
+                        && r.right > bestRight) {
+                    bestRight = r.right;
+                    best = child;
+                }
+            }
+            if (best != null && clickNodeUpwards(best)) return true;
+            current = parent;
+        }
+
+        // 2) 坐标兜底：找刷新订单的可点击容器，点其左侧约 15% 容器宽度的位置（底部导航按钮宽度）
+        AccessibilityNodeInfo container = refresh;
+        for (int i = 0; container != null && i < 6; i++) {
+            if (container.isClickable()) break;
+            container = container.getParent();
+        }
+        if (container != null) {
+            Rect cr = new Rect();
+            container.getBoundsInScreen(cr);
+            if (cr.width() > 0 && cr.height() > 0) {
+                int x = Math.max(10, cr.left - (int) (cr.width() * 0.15));
+                int y = cr.centerY();
+                Log.d(TAG, "语音指令: 按坐标点击跑单中心(" + x + "," + y + ")");
+                return dispatchTap(x, y);
+            }
+        }
+        return false;
+    }
+
+    /** 底部大按钮文字：上线时是「刷新订单」，下线时是「立即上线」。 */
+    private AccessibilityNodeInfo findBottomActionButton(AccessibilityNodeInfo root) {
+        for (String keyword : new String[]{"刷新订单", "立即上线"}) {
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(keyword);
+            if (nodes != null && !nodes.isEmpty()) return nodes.get(0);
+        }
+        return null;
+    }
+
+    private boolean dispatchTap(int x, int y) {
+        try {
+            Path path = new Path();
+            path.moveTo(x, y);
+            GestureDescription gesture = new GestureDescription.Builder()
+                    .addStroke(new GestureDescription.StrokeDescription(path, 0, 80))
+                    .build();
+            return dispatchGesture(gesture, null, null);
+        } catch (Exception e) {
+            Log.d(TAG, "语音指令点击失败: " + e);
+            return false;
+        }
+    }
+
+    /**
+     * 语音抢单前的距离校验：只允许抢取货/送货距离都符合设置的订单，
+     * 防止喊「抢」时误抢超出距离范围的订单。
+     */
+    private boolean withinDistanceRulesForGrab(AccessibilityNodeInfo root) {
+        StringBuilder text = new StringBuilder();
+        List<Integer> tops = new ArrayList<>();
+        collectTextOnly(root, 0, text, tops);
+        String screenText = text.toString();
+        if (screenText.isEmpty()) {
+            Log.d(TAG, "语音抢单距离校验: 屏幕文字为空");
+            showGrabFeedback("未读取到订单距离，已取消抢单");
+            return false;
+        }
+        int[] card = OrderParser.parseFirstCard(screenText, tops);
+        if (card == null) {
+            Log.d(TAG, "语音抢单距离校验: 无法解析首单距离");
+            showGrabFeedback("未解析到首单距离，已取消抢单");
+            return false;
+        }
+        SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        int pickupLimit = prefs.getInt(MainActivity.KEY_PICKUP_THRESHOLD, MainActivity.DEFAULT_PICKUP_THRESHOLD);
+        int deliveryLimit = prefs.getInt(MainActivity.KEY_DELIVERY_THRESHOLD, MainActivity.DEFAULT_DELIVERY_THRESHOLD);
+        Log.d(TAG, "语音抢单距离校验: 首单取货" + card[0] + "米(上限" + pickupLimit + "米) 送货" + card[1] + "米(上限" + deliveryLimit + "米)");
+        List<String> exceeded = new ArrayList<>();
+        if (card[0] > pickupLimit) exceeded.add("取货" + card[0] + "米超上限" + pickupLimit + "米");
+        if (card[1] > deliveryLimit) exceeded.add("送货" + card[1] + "米超上限" + deliveryLimit + "米");
+        if (!exceeded.isEmpty()) {
+            showGrabFeedback("首单" + join(exceeded, "、") + "，不抢");
+            return false;
+        }
+        return true;
+    }
+
+    /** 只收集屏幕文字和字符坐标，不触碰轮询用的 tab/标记状态。 */
+    private void collectTextOnly(AccessibilityNodeInfo node, int depth, StringBuilder out, List<Integer> tops) {
+        if (node == null || depth > MAX_DEPTH) return;
+        CharSequence nodeText = node.getText();
+        CharSequence nodeDesc = node.getContentDescription();
+        if (nodeText != null && nodeText.length() > 0) {
+            Rect bounds = new Rect();
+            node.getBoundsInScreen(bounds);
+            for (int i = 0; i < nodeText.length() + 1; i++) tops.add(bounds.top);
+            out.append(nodeText).append(" ");
+        }
+        if (nodeDesc != null && nodeDesc.length() > 0) {
+            Rect bounds = new Rect();
+            node.getBoundsInScreen(bounds);
+            for (int i = 0; i < nodeDesc.length() + 1; i++) tops.add(bounds.top);
+            out.append(nodeDesc).append(" ");
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            collectTextOnly(node.getChild(i), depth + 1, out, tops);
+        }
+    }
+
+    private static String join(List<String> parts, String separator) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) sb.append(separator);
+            sb.append(parts.get(i));
+        }
+        return sb.toString();
+    }
+
+    private void showGrabFeedback(String message) {
+        try {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Log.d(TAG, "抢单提示失败: " + e);
+        }
+        FloatingStatus.alert(this, message);
     }
 
     /** 找到第一个「抢单/接受转单」按钮所在的文字节点。 */
     private AccessibilityNodeInfo findGrabNode(AccessibilityNodeInfo root) {
-        List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText("抢单");
-        if (nodes == null || nodes.isEmpty()) {
-            nodes = root.findAccessibilityNodeInfosByText("接受转单");
-        }
-        if (nodes == null) return null;
-        for (AccessibilityNodeInfo node : nodes) {
-            if (node == null) continue;
-            CharSequence t = node.getText();
-            if (t != null) {
-                String s = t.toString().trim();
-                if (s.equals("抢单") || s.equals("接受转单") || s.equals("抢")) return node;
+        return findGrabButton(root);
+    }
+
+    /** 按关键词查找「抢单」或「接受转单」按钮节点。 */
+    private AccessibilityNodeInfo findGrabButton(AccessibilityNodeInfo root) {
+        String[] keywords = {"抢单", "接受转单", "抢"};
+        for (String keyword : keywords) {
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(keyword);
+            if (nodes == null) continue;
+            for (AccessibilityNodeInfo node : nodes) {
+                if (node == null) continue;
+                CharSequence t = node.getText();
+                if (t != null && isGrabButtonText(t.toString().trim())) return node;
             }
         }
         return null;
+    }
+
+    private boolean isGrabButtonText(String text) {
+        return text.equals("抢单") || text.equals("抢") || text.equals("接受转单")
+                || text.contains("抢单") || text.contains("接受转单");
     }
 
     /** 蜂鸟为「右滑抢单」：在首单卡片/按钮行上从左侧向右滑动。 */
@@ -294,36 +594,17 @@ public class OrderMonitorService extends AccessibilityService {
     }
 
     private boolean hasGrabButtonNode(AccessibilityNodeInfo root) {
-        List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText("抢单");
-        if (nodes == null || nodes.isEmpty()) {
-            nodes = root.findAccessibilityNodeInfosByText("抢");
-        }
-        if (nodes == null) return false;
-        for (AccessibilityNodeInfo node : nodes) {
-            if (node == null) continue;
-            CharSequence t = node.getText();
-            if (t != null) {
-                String s = t.toString().trim();
-                if (s.equals("抢单") || s.equals("抢") || s.equals("接受转单")) return true;
-            }
-        }
-        return false;
+        return findGrabButton(root) != null;
     }
 
     private boolean clickFirstGrab(AccessibilityNodeInfo root) {
-        List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText("抢单");
-        if (nodes == null || nodes.isEmpty()) {
-            nodes = root.findAccessibilityNodeInfosByText("抢");
-        }
-        for (AccessibilityNodeInfo node : nodes) {
-            if (node == null) continue;
-            AccessibilityNodeInfo current = node;
-            for (int i = 0; current != null && i < 6; i++) {
-                if (current.isClickable()) {
-                    return current.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                }
-                current = current.getParent();
+        AccessibilityNodeInfo node = findGrabButton(root);
+        AccessibilityNodeInfo current = node;
+        for (int i = 0; current != null && i < 6; i++) {
+            if (current.isClickable()) {
+                return current.performAction(AccessibilityNodeInfo.ACTION_CLICK);
             }
+            current = current.getParent();
         }
         return false;
     }
@@ -527,6 +808,15 @@ public class OrderMonitorService extends AccessibilityService {
         return 2;
     }
 
+    /** 记录最近提醒过的订单指纹（最多10个），防止同一订单被挤下去又回到顶部时重复提醒。 */
+    private void rememberOrder(String fingerprint) {
+        recentOrderFingerprints.remove(fingerprint);
+        recentOrderFingerprints.add(0, fingerprint);
+        while (recentOrderFingerprints.size() > 10) {
+            recentOrderFingerprints.remove(recentOrderFingerprints.size() - 1);
+        }
+    }
+
     private void updateScreenChange(String text) {
         String fingerprint = text.substring(0, Math.min(text.length(), 200));
         if (!fingerprint.equals(lastScreenFingerprint)) {
@@ -552,9 +842,15 @@ public class OrderMonitorService extends AccessibilityService {
         performPullRefresh();
     }
 
-    /** 每次刷新间隔随机 4~20 秒。 */
     private long randomRefreshDelay() {
-        return MIN_REFRESH_INTERVAL_MS + ThreadLocalRandom.current().nextLong(REFRESH_INTERVAL_RANDOM_MS + 1);
+        SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        int minSec = MainActivity.normalizeRefreshSeconds(
+                prefs.getInt(MainActivity.KEY_REFRESH_MIN_SECONDS, MainActivity.DEFAULT_REFRESH_MIN_SECONDS));
+        int maxSec = MainActivity.normalizeRefreshSeconds(
+                prefs.getInt(MainActivity.KEY_REFRESH_MAX_SECONDS, MainActivity.DEFAULT_REFRESH_MAX_SECONDS));
+        if (maxSec < minSec) maxSec = minSec;
+        long spanMs = (maxSec - minSec) * 1000L;
+        return minSec * 1000L + ThreadLocalRandom.current().nextLong(spanMs + 1);
     }
 
     /** 优先点击蜂鸟页面底部的「刷新订单」按钮；找不到按钮时再退回下拉刷新手势。 */
@@ -704,34 +1000,64 @@ public class OrderMonitorService extends AccessibilityService {
             return;
         }
         int priceCents = OrderParser.parsePrice(text, tops);
+        String cardFingerprint = OrderParser.firstCardFingerprint(text, tops);
         pollLog("首单: 取货" + card[0] + "米 送货" + card[1] + "米 价格" + priceCents + "分");
         int pickupLimit = prefs.getInt(MainActivity.KEY_PICKUP_THRESHOLD, MainActivity.DEFAULT_PICKUP_THRESHOLD);
         int deliveryLimit = prefs.getInt(MainActivity.KEY_DELIVERY_THRESHOLD, MainActivity.DEFAULT_DELIVERY_THRESHOLD);
         int highPriceFen = prefs.getInt(MainActivity.KEY_HIGH_PRICE_THRESHOLD_FEN, MainActivity.DEFAULT_HIGH_PRICE_FEN);
         if (baselineDirty) {
             baselineDirty = false;
-            lastTopSignature = null;
-            Log.d(TAG, "阈值已修改，重新评估首单");
+            recentOrderFingerprints.clear();
+            Log.d(TAG, "阈值已修改，清空去重记录重新评估");
+        }
+        if (routePrefsDirty) {
+            routePrefsDirty = false;
+            recentRouteRejectedFingerprints.clear();
+            Log.d(TAG, "顺路偏好已变更，清空顺路过滤记录重新评估");
         }
         if (!baselineReady) {
-            lastTopSignature = signatureOf(card, priceCents);
             baselineReady = true;
             Log.d(TAG, "首次扫描，建立基线");
             return;
         }
-        String signature = signatureOf(card, priceCents);
-        if (signature.equals(lastTopSignature)) return;
+        String signature = cardFingerprint;
+        if (recentOrderFingerprints.contains(signature)) {
+            Log.d(TAG, "首单已在近期提醒过，跳过重复提醒");
+            return;
+        }
         boolean withinDelivery = card[1] <= deliveryLimit;
         if (!withinDelivery) return;
         boolean withinPickup = card[0] <= pickupLimit;
         boolean highPrice = priceCents >= 0 && priceCents >= highPriceFen;
         if (!withinPickup && !highPrice) return;
-        lastTopSignature = signature;
+        boolean routeFiltered = !TextUtils.isEmpty(
+                prefs.getString(RoutePreferenceActivity.KEY_ROUTE_PICKUP_NAME, ""));
+        String routeDetail = "";
+        if (routeFiltered) {
+            if (recentRouteRejectedFingerprints.contains(signature)) {
+                Log.d(TAG, "首单已被顺路过滤拦截过，跳过重复解析");
+                return;
+            }
+            RouteCheckResult rc = routeCheck(text, tops);
+            if (!rc.matched) {
+                rememberRouteRejected(signature);
+                pollLog("顺路过滤拦截: " + rc.reason);
+                return;
+            }
+            routeDetail = rc.detail;
+        }
+        rememberOrder(signature);
         long now = System.currentTimeMillis();
         if (now - lastAlertAt < MIN_ALERT_INTERVAL_MS) return;
         lastAlertAt = now;
         boolean highFloor = floor >= STAIR_FLOOR_ALERT;
-        if (highPrice) {
+        if (routeFiltered) {
+            Log.d(TAG, "新订单且符合顺路条件，触发提醒: 取货" + card[0] + "米 送货" + card[1] + "米"
+                    + " 顺路详情: " + routeDetail
+                    + (highFloor ? " 高楼层" + floor + "楼" : ""));
+            AlertSender.sendRoute(this, card[0], card[1], highFloor ? floor : 0,
+                    highPrice ? priceCents : -1, routeDetail);
+        } else if (highPrice) {
             Log.d(TAG, "新订单且为高价单，重点提醒: 取货" + card[0] + "米 送货" + card[1] + "米 价格"
                     + priceCents + "分" + (highFloor ? " 高楼层" + floor + "楼" : ""));
             AlertSender.sendHighPrice(this, card[0], card[1], priceCents, highFloor ? floor : 0);
@@ -742,8 +1068,89 @@ public class OrderMonitorService extends AccessibilityService {
         }
     }
 
-    private static String signatureOf(int[] card, int priceCents) {
-        return card[0] + "-" + card[1] + "-" + priceCents;
+    /** 顺路比对结果。matched=false 时 reason 说明拦截原因；matched=true 时 detail 用于提醒文案。 */
+    private static class RouteCheckResult {
+        boolean matched;
+        String reason = "";
+        String detail = "";
+    }
+
+    /**
+     * 把订单首卡的取货/送货地址解析成坐标，与设置的希望取货/送货点做顺路比对。
+     * 只在后台线程调用（内部会走高德同步反查）。
+     */
+    private RouteCheckResult routeCheck(String text, List<Integer> tops) {
+        RouteCheckResult result = new RouteCheckResult();
+        SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        float pickupLat = prefs.getFloat(RoutePreferenceActivity.KEY_ROUTE_PICKUP_LAT, Float.NaN);
+        float pickupLng = prefs.getFloat(RoutePreferenceActivity.KEY_ROUTE_PICKUP_LNG, Float.NaN);
+        float deliveryLat = prefs.getFloat(RoutePreferenceActivity.KEY_ROUTE_DELIVERY_LAT, Float.NaN);
+        float deliveryLng = prefs.getFloat(RoutePreferenceActivity.KEY_ROUTE_DELIVERY_LNG, Float.NaN);
+        if (Float.isNaN(pickupLat) || Float.isNaN(pickupLng)
+                || Float.isNaN(deliveryLat) || Float.isNaN(deliveryLng)) {
+            result.reason = "顺路偏好坐标未保存，请重新打开设置页保存";
+            return result;
+        }
+        String[] addresses = OrderParser.parseFirstCardAddresses(text, tops);
+        if (addresses == null) {
+            result.reason = "未解析到订单取货/送货地址（首卡结构不匹配）";
+            return result;
+        }
+        if (routeGeocoder == null) {
+            routeGeocoder = new RouteGeocoder(this);
+        }
+        routeGeocoder.refreshRegion();
+        RouteMatcher.GeoPoint orderPickup = routeGeocoder.resolve(addresses[0]);
+        RouteMatcher.GeoPoint orderDelivery = routeGeocoder.resolve(addresses[1]);
+        Log.d(TAG, "顺路地址解析: 取货[" + addresses[0] + "]="
+                + (orderPickup == null ? "失败" : orderPickup.lat + "," + orderPickup.lng)
+                + " 送货[" + addresses[1] + "]="
+                + (orderDelivery == null ? "失败" : orderDelivery.lat + "," + orderDelivery.lng));
+        if (orderPickup == null || orderDelivery == null) {
+            result.reason = "订单地址无法解析（取货"
+                    + (orderPickup == null ? "失败" : "OK") + "，送货"
+                    + (orderDelivery == null ? "失败" : "OK")
+                    + "）：未标记且高德反查失败，可在地点管理中补充标记";
+            return result;
+        }
+        RouteMatcher.Route prefRoute = new RouteMatcher.Route(
+                new RouteMatcher.GeoPoint(pickupLat, pickupLng),
+                new RouteMatcher.GeoPoint(deliveryLat, deliveryLng));
+        RouteMatcher.Route orderRoute = new RouteMatcher.Route(orderPickup, orderDelivery);
+        int pickupLimit = prefs.getInt(RouteTestActivity.KEY_PICKUP_LIMIT, RouteTestActivity.DEFAULT_PICKUP_LIMIT);
+        int deliveryLimit = prefs.getInt(RouteTestActivity.KEY_DELIVERY_LIMIT, RouteTestActivity.DEFAULT_DELIVERY_LIMIT);
+        int angleLimit = prefs.getInt(RouteTestActivity.KEY_ANGLE_LIMIT, RouteTestActivity.DEFAULT_ANGLE_LIMIT);
+        RouteMatcher.CompareResult cr = RouteMatcher.compare(
+                prefRoute, orderRoute, pickupLimit, deliveryLimit, angleLimit);
+        String angleText = cr.angleDegrees < 0 ? "不可算"
+                : String.format(Locale.CHINA, "%.1f度", cr.angleDegrees);
+        result.detail = "取货差" + formatMeters(cr.pickupMeters)
+                + "，送货差" + formatMeters(cr.deliveryMeters)
+                + "，夹角" + angleText;
+        result.matched = cr.matched;
+        if (!cr.matched) {
+            result.reason = "取货差" + formatMeters(cr.pickupMeters) + "(上限" + pickupLimit + "m)"
+                    + "，送货差" + formatMeters(cr.deliveryMeters) + "(上限" + deliveryLimit + "m)"
+                    + "，夹角" + angleText + "(上限" + angleLimit + "度)";
+        }
+        Log.d(TAG, "顺路比对: " + result.detail + " => " + (result.matched ? "顺路" : "不顺路"));
+        return result;
+    }
+
+    /** 记录最近被顺路过滤拦截的订单指纹（最多10个），避免每轮轮询重复反查。 */
+    private void rememberRouteRejected(String fingerprint) {
+        recentRouteRejectedFingerprints.remove(fingerprint);
+        recentRouteRejectedFingerprints.add(0, fingerprint);
+        while (recentRouteRejectedFingerprints.size() > 10) {
+            recentRouteRejectedFingerprints.remove(recentRouteRejectedFingerprints.size() - 1);
+        }
+    }
+
+    private static String formatMeters(double meters) {
+        if (meters < 1000) {
+            return Math.round(meters) + "m";
+        }
+        return String.format(Locale.CHINA, "%.1fkm", meters / 1000);
     }
 
     @Override

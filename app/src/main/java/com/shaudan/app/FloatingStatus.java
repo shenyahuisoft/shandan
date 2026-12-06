@@ -78,6 +78,30 @@ public final class FloatingStatus {
         });
     }
 
+    /** 在悬浮窗上短暂显示一条提示，防止 MIUI 等系统吞掉后台 Toast 导致“没反应”。 */
+    public static void alert(Context context, String message) {
+        Context app = context.getApplicationContext();
+        new Handler(Looper.getMainLooper()).post(() -> {
+            showOnMainThread(app);
+            if (overlayView == null) return;
+            overlayView.setText(message);
+            try {
+                GradientDrawable bg = (GradientDrawable) overlayView.getBackground();
+                bg.setColor(0xCCB71C1C);
+            } catch (Exception ignored) {
+            }
+            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                if (overlayView == null) return;
+                overlayView.setText("🟢 闪单监控中");
+                try {
+                    GradientDrawable bg = (GradientDrawable) overlayView.getBackground();
+                    bg.setColor(0xCC2E7D32);
+                } catch (Exception ignored) {
+                }
+            }, 2600L);
+        });
+    }
+
     private static int dp(Context c, int v) {
         return Math.round(v * c.getResources().getDisplayMetrics().density);
     }

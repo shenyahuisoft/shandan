@@ -18,6 +18,7 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.SeekBar;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -38,6 +39,13 @@ public class MainActivity extends AppCompatActivity {
     public static final int DEFAULT_DELIVERY_THRESHOLD = 5000;
     public static final int DEFAULT_HIGH_PRICE_FEN = 1000;
     public static final boolean DEFAULT_AUTO_REFRESH = true;
+    public static final String KEY_REFRESH_MIN_SECONDS = "refresh_interval_min_seconds";
+    public static final String KEY_REFRESH_MAX_SECONDS = "refresh_interval_max_seconds";
+    public static final int DEFAULT_REFRESH_MIN_SECONDS = 5;
+    public static final int DEFAULT_REFRESH_MAX_SECONDS = 20;
+    /** 刷新间隔允许的边界（秒），超出按边界收敛。 */
+    public static final int REFRESH_INTERVAL_MIN_LIMIT = 5;
+    public static final int REFRESH_INTERVAL_MAX_LIMIT = 25;
     public static final String KEY_ALERT_VOLUME_PERCENT = "alert_volume_percent";
     public static final int DEFAULT_ALERT_VOLUME_PERCENT = 100;
     public static final String KEY_VOICE_GRAB = "voice_grab";
@@ -50,9 +58,11 @@ public class MainActivity extends AppCompatActivity {
 
     private SharedPreferences prefs;
     private TextView statusText;
-    private EditText pickupInput;
-    private EditText deliveryInput;
+    private Spinner pickupInput;
+    private Spinner deliveryInput;
     private EditText highPriceInput;
+    private Spinner refreshMinInput;
+    private Spinner refreshMaxInput;
     private CheckBox autoRefreshCheck;
     private CheckBox voiceGrabCheck;
     private SeekBar volumeSlider;
@@ -78,7 +88,14 @@ public class MainActivity extends AppCompatActivity {
         statusText = findViewById(R.id.status_text);
         pickupInput = findViewById(R.id.pickup_input);
         deliveryInput = findViewById(R.id.delivery_input);
+        int halfScreen = Math.round(getResources().getDisplayMetrics().heightPixels * 0.5f);
+        ((BoundedHeightSpinner) pickupInput).setMaxDropDownHeightPx(halfScreen);
+        ((BoundedHeightSpinner) deliveryInput).setMaxDropDownHeightPx(halfScreen);
         highPriceInput = findViewById(R.id.high_price_input);
+        refreshMinInput = findViewById(R.id.refresh_min_input);
+        refreshMaxInput = findViewById(R.id.refresh_max_input);
+        ((BoundedHeightSpinner) refreshMinInput).setMaxDropDownHeightPx(halfScreen);
+        ((BoundedHeightSpinner) refreshMaxInput).setMaxDropDownHeightPx(halfScreen);
         autoRefreshCheck = findViewById(R.id.auto_refresh_check);
         voiceGrabCheck = findViewById(R.id.voice_grab_check);
         volumeSlider = findViewById(R.id.volume_slider);
@@ -87,9 +104,13 @@ public class MainActivity extends AppCompatActivity {
         a11yButton = findViewById(R.id.btn_a11y);
         alertText = findViewById(R.id.alert_text);
 
-        pickupInput.setText(String.valueOf(prefs.getInt(KEY_PICKUP_THRESHOLD, DEFAULT_PICKUP_THRESHOLD)));
-        deliveryInput.setText(String.valueOf(prefs.getInt(KEY_DELIVERY_THRESHOLD, DEFAULT_DELIVERY_THRESHOLD)));
+        pickupInput.setSelection(indexForPickupMeters(prefs.getInt(KEY_PICKUP_THRESHOLD, DEFAULT_PICKUP_THRESHOLD)));
+        deliveryInput.setSelection(indexForDeliveryMeters(prefs.getInt(KEY_DELIVERY_THRESHOLD, DEFAULT_DELIVERY_THRESHOLD)));
         highPriceInput.setText(formatYuan(prefs.getInt(KEY_HIGH_PRICE_THRESHOLD_FEN, DEFAULT_HIGH_PRICE_FEN)));
+        refreshMinInput.setSelection(indexForRefreshSeconds(
+                prefs.getInt(KEY_REFRESH_MIN_SECONDS, DEFAULT_REFRESH_MIN_SECONDS)));
+        refreshMaxInput.setSelection(indexForRefreshSeconds(
+                prefs.getInt(KEY_REFRESH_MAX_SECONDS, DEFAULT_REFRESH_MAX_SECONDS)));
         autoRefreshCheck.setChecked(prefs.getBoolean(KEY_AUTO_REFRESH, DEFAULT_AUTO_REFRESH));
         autoRefreshCheck.setOnCheckedChangeListener((button, checked) ->
                 prefs.edit().putBoolean(KEY_AUTO_REFRESH, checked).apply());
@@ -119,6 +140,12 @@ public class MainActivity extends AppCompatActivity {
         findViewById(R.id.btn_a11y).setOnClickListener(v ->
                 onA11yClick());
         findViewById(R.id.btn_keepalive).setOnClickListener(v -> openKeepAliveSettings());
+        findViewById(R.id.btn_poi).setOnClickListener(v ->
+                startActivity(new Intent(this, PoiManageActivity.class)));
+        findViewById(R.id.btn_route_test).setOnClickListener(v ->
+                startActivity(new Intent(this, RouteTestActivity.class)));
+        findViewById(R.id.btn_route_pref).setOnClickListener(v ->
+                startActivity(new Intent(this, RoutePreferenceActivity.class)));
         findViewById(R.id.btn_test).setOnClickListener(v ->
                 AlertSender.send(this, 143, 7400));
     }
@@ -188,6 +215,18 @@ public class MainActivity extends AppCompatActivity {
                     new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
             return;
         }
+        if (checked && !hasA11yPermission()) {
+            voiceGrabCheck.setChecked(false);
+            statusText.setText("语音抢单需要先开启屏幕读取权限");
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            return;
+        }
+        if (checked && !prefs.getBoolean(KEY_STARTED, false)) {
+            voiceGrabCheck.setChecked(false);
+            statusText.setText("语音抢单需要先点击「开始接单」");
+            Toast.makeText(this, "请先开始接单，再开启语音抢单", Toast.LENGTH_SHORT).show();
+            return;
+        }
         prefs.edit().putBoolean(KEY_VOICE_GRAB, checked).apply();
         if (OrderMonitorService.instance != null) {
             OrderMonitorService.instance.setVoiceGrabEnabled(checked);
@@ -255,7 +294,10 @@ public class MainActivity extends AppCompatActivity {
         pickupInput.setEnabled(!started);
         deliveryInput.setEnabled(!started);
         highPriceInput.setEnabled(!started);
+        refreshMinInput.setEnabled(!started);
+        refreshMaxInput.setEnabled(!started);
         autoRefreshCheck.setEnabled(!started);
+        voiceGrabCheck.setEnabled(started);
         // 提醒音量运行中也可以随时调，不随开始/结束禁用。
         if (!hasA11yPermission()) {
             statusText.setText(started
@@ -279,10 +321,27 @@ public class MainActivity extends AppCompatActivity {
     private void saveThresholds() {
         OrderMonitorService.baselineDirty = true;
         prefs.edit()
-                .putInt(KEY_PICKUP_THRESHOLD, parseMeters(pickupInput, DEFAULT_PICKUP_THRESHOLD))
-                .putInt(KEY_DELIVERY_THRESHOLD, parseMeters(deliveryInput, DEFAULT_DELIVERY_THRESHOLD))
+                .putInt(KEY_PICKUP_THRESHOLD, selectedMeters(pickupInput, DEFAULT_PICKUP_THRESHOLD))
+                .putInt(KEY_DELIVERY_THRESHOLD, selectedMeters(deliveryInput, DEFAULT_DELIVERY_THRESHOLD))
                 .putInt(KEY_HIGH_PRICE_THRESHOLD_FEN, parseYuanToFen(highPriceInput, DEFAULT_HIGH_PRICE_FEN))
+                .putInt(KEY_REFRESH_MIN_SECONDS, normalizeRefreshSeconds(
+                        selectedSeconds(refreshMinInput, DEFAULT_REFRESH_MIN_SECONDS)))
+                .putInt(KEY_REFRESH_MAX_SECONDS, normalizeRefreshSeconds(
+                        selectedSeconds(refreshMaxInput, DEFAULT_REFRESH_MAX_SECONDS)))
                 .apply();
+        // 下限超出上限时收敛，避免保存出「下限 > 上限」的无效区间。
+        int minSec = prefs.getInt(KEY_REFRESH_MIN_SECONDS, DEFAULT_REFRESH_MIN_SECONDS);
+        int maxSec = prefs.getInt(KEY_REFRESH_MAX_SECONDS, DEFAULT_REFRESH_MAX_SECONDS);
+        if (minSec > maxSec) {
+            maxSec = minSec;
+            prefs.edit().putInt(KEY_REFRESH_MAX_SECONDS, maxSec).apply();
+            refreshMaxInput.setSelection(indexForRefreshSeconds(maxSec));
+        }
+    }
+
+    public static int normalizeRefreshSeconds(int seconds) {
+        int step5 = Math.round(seconds / 5f) * 5;
+        return clampIndex(step5, REFRESH_INTERVAL_MIN_LIMIT, REFRESH_INTERVAL_MAX_LIMIT);
     }
 
     private static int parseYuanToFen(EditText input, int fallbackFen) {
@@ -302,13 +361,41 @@ public class MainActivity extends AppCompatActivity {
         return String.format(Locale.CHINA, "%.2f", fen / 100.0);
     }
 
-    private static int parseMeters(EditText input, int fallback) {
-        String text = input.getText().toString().trim();
+    private static int selectedMeters(Spinner spinner, int fallback) {
+        return selectedSeconds(spinner, fallback);
+    }
+
+    private static int selectedSeconds(Spinner spinner, int fallback) {
+        Object item = spinner.getSelectedItem();
+        if (item == null) return fallback;
+        String text = item.toString().trim();
         if (TextUtils.isEmpty(text)) return fallback;
         try {
             return Integer.parseInt(text);
         } catch (NumberFormatException e) {
             return fallback;
         }
+    }
+
+    private static int indexForPickupMeters(int meters) {
+        return clampIndex(Math.round((meters - 500) / 500f), 6);
+    }
+
+    private static int indexForDeliveryMeters(int meters) {
+        return clampIndex(Math.round((meters - 1000) / 500f), 19);
+    }
+
+    private static int indexForRefreshSeconds(int seconds) {
+        return clampIndex(Math.round((seconds - 5) / 5f), 5);
+    }
+
+    private static int clampIndex(int index, int count) {
+        if (index < 0) return 0;
+        if (index >= count) return count - 1;
+        return index;
+    }
+
+    private static int clampIndex(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
     }
 }
