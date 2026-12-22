@@ -22,6 +22,15 @@
         android:singleLine="true"
         android:textSize="16sp" />
 
+    <CheckBox
+        android:id="@+id/mark_no_elevator"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="无电梯（6楼及以上标注高层无电梯）"
+        android:textColor="#E65100"
+        android:textSize="14sp" />
+
     <TextView
         android:id="@+id/mark_info_text"
         android:layout_width="match_parent"

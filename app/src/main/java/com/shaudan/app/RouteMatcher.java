@@ -1,5 +1,6 @@
 package com.shaudan.app;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -14,6 +15,13 @@ import java.util.List;
  * 3) 夹角：两条线路（取货→送货）的夹角 < 上限（默认 30 度）
  */
 final class RouteMatcher {
+
+    /** 线路短于该长度（米）时定位误差会让夹角失真，此时不做夹角判定。 */
+    static final double MIN_ANGLE_SEGMENT_METERS = 300;
+    /** 本地标记点参与匹配的最短名称长度，防止“大厦”等通用词误命中。 */
+    static final int MIN_MARK_NAME_LENGTH = 3;
+    /** 语音播报按坐标附近匹配已登记顺路小区的最大半径（米）。 */
+    static final double SPEECH_NEARBY_POI_METERS = 150.0;
 
     /** 经纬度点。 */
     static class GeoPoint {
@@ -62,21 +70,118 @@ final class RouteMatcher {
 
     /** 从地址文字里找命中的标记点（双向包含，取最长命中名），没有返回 null。 */
     static Poi findMarkedPoi(List<Poi> pois, String addressText) {
-        String addr = GeoMath.normalizeName(addressText);
-        if (addr.isEmpty()) return null;
+        String addr = normalizeForPoiMatch(addressText);
+        if (addr.isEmpty() || pois == null) return null;
         Poi best = null;
         int bestLen = 0;
         for (Poi poi : pois) {
-            String name = GeoMath.normalizeName(poi.name);
+            if (poi == null || poi.name == null) continue;
+            String name = normalizeForPoiMatch(poi.name);
             if (name.isEmpty()) continue;
-            if (addr.contains(name) || name.contains(addr)) {
-                if (name.length() > bestLen) {
-                    best = poi;
-                    bestLen = name.length();
-                }
+            boolean hit;
+            if (addr.contains(name)) {
+                // 订单地址包含标记名：名称太短（如“大厦”“花苑”）容易误命中，至少 3 个字。
+                hit = name.length() >= MIN_MARK_NAME_LENGTH;
+            } else if (name.contains(addr)) {
+                // 标记名包含订单地址：地址片段须足够长且占标记名一半以上，避免短词误命中。
+                hit = addr.length() >= MIN_MARK_NAME_LENGTH
+                        && addr.length() * 2 >= name.length();
+            } else {
+                hit = false;
+            }
+            if (hit && name.length() > bestLen) {
+                best = poi;
+                bestLen = name.length();
             }
         }
         return best;
+    }
+
+    /**
+     * 为顺路语音播报匹配「顺路地点管理」里已登记的小区/建筑名字：
+     * 1) 优先按文字匹配最长登记名（严格返回登记名原文）；
+     * 2) 文字未命中时，按送货坐标匹配 150 米内最近的已登记小区名。
+     */
+    static String findCommunityPoiForSpeech(List<Poi> pois, String addressText, GeoPoint deliveryPoint) {
+        if (pois == null || pois.isEmpty()) return "";
+        List<Poi> communityPois = new ArrayList<>();
+        for (Poi poi : pois) {
+            if (isSpeakableCommunityPoi(poi)) {
+                communityPois.add(poi);
+            }
+        }
+        if (communityPois.isEmpty()) return "";
+        Poi byText = findMarkedPoi(communityPois, addressText);
+        if (byText != null && byText.name != null) {
+            return byText.name.trim();
+        }
+        if (deliveryPoint != null && !Double.isNaN(deliveryPoint.lat) && !Double.isNaN(deliveryPoint.lng)) {
+            Poi nearest = null;
+            double bestDist = SPEECH_NEARBY_POI_METERS;
+            for (Poi poi : communityPois) {
+                if (Double.isNaN(poi.lat) || Double.isNaN(poi.lng)) continue;
+                double d = GeoMath.haversineMeters(deliveryPoint.lat, deliveryPoint.lng, poi.lat, poi.lng);
+                if (d <= bestDist) {
+                    bestDist = d;
+                    nearest = poi;
+                }
+            }
+            if (nearest != null && nearest.name != null) {
+                return nearest.name.trim();
+            }
+        }
+        return "";
+    }
+
+    /**
+     * 为送货地址匹配地点库里的登记点（先文字包含匹配，再按送货坐标 150 米内匹配），
+     * 用于判定小区“无电梯”等属性；未匹配到返回 null。
+     */
+    static Poi findMatchedPoiForDelivery(List<Poi> pois, String addressText, GeoPoint deliveryPoint) {
+        if (pois == null || pois.isEmpty()) return null;
+        Poi byText = findMarkedPoi(pois, addressText);
+        if (byText != null) return byText;
+        if (deliveryPoint != null && !Double.isNaN(deliveryPoint.lat) && !Double.isNaN(deliveryPoint.lng)) {
+            Poi nearest = null;
+            double bestDist = SPEECH_NEARBY_POI_METERS;
+            for (Poi poi : pois) {
+                if (poi == null || Double.isNaN(poi.lat) || Double.isNaN(poi.lng)) continue;
+                double d = GeoMath.haversineMeters(deliveryPoint.lat, deliveryPoint.lng, poi.lat, poi.lng);
+                if (d <= bestDist) {
+                    bestDist = d;
+                    nearest = poi;
+                }
+            }
+            return nearest;
+        }
+        return null;
+    }
+
+    /** 过滤掉地点库中登记的餐饮/零售门店和纯路弄门牌，避免把商户或路号当小区名播报。 */
+    private static boolean isSpeakableCommunityPoi(Poi poi) {
+        if (poi == null || poi.name == null) return false;
+        String name = poi.name.trim();
+        if (name.length() < 2) return false;
+        String type = poi.poiType == null ? "" : poi.poiType;
+        if (type.contains("餐饮") || type.contains("购物") || type.contains("生活服务")) {
+            return false;
+        }
+        if (AudioAlertPlayer.isMerchantOrPureRoadName(name)) {
+            return false;
+        }
+        return true;
+    }
+
+    /** 匹配归一化：在去空白/全半角归一基础上，将“一期~十期”统一为“1期~10期”，消除登记名与订单写法差异。 */
+    static String normalizeForPoiMatch(String raw) {
+        String s = GeoMath.normalizeName(raw);
+        if (s.isEmpty() || !s.contains("期")) return s;
+        String[] cn = {"十期", "一十一期", "一期", "二期", "三期", "四期", "五期", "六期", "七期", "八期", "九期"};
+        String[] num = {"10期", "11期", "1期", "2期", "3期", "4期", "5期", "6期", "7期", "8期", "9期"};
+        for (int i = 0; i < cn.length; i++) {
+            s = s.replace(cn[i], num[i]);
+        }
+        return s;
     }
 
     /** 对比两条线路是否顺路。 */
@@ -104,11 +209,24 @@ final class RouteMatcher {
         double[] v2 = toMetersVector(route2.pickup, route2.delivery, midLat);
         double n1 = Math.hypot(v1[0], v1[1]);
         double n2 = Math.hypot(v2[0], v2[1]);
-        if (n1 < 1 || n2 < 1) return -1;
+        if (n1 < MIN_ANGLE_SEGMENT_METERS || n2 < MIN_ANGLE_SEGMENT_METERS) return -1;
         double dot = v1[0] * v2[0] + v1[1] * v2[1];
         double cos = dot / (n1 * n2);
         cos = Math.max(-1.0, Math.min(1.0, cos));
         return Math.toDegrees(Math.acos(cos));
+    }
+
+    /**
+     * 计算 point 相对于起点 from 沿参考方向 (from -> target) 的前进投影距离（米）。
+     * 返回 <= 0 表示 point 还在 from 的身后（反方向）或原地未前进；目标距离过短时返回 Double.NaN。
+     */
+    static double forwardProjectionMeters(GeoPoint from, GeoPoint target, GeoPoint point) {
+        double midLat = Math.toRadians((from.lat + target.lat) / 2);
+        double[] ref = toMetersVector(from, target, midLat);
+        double refLen = Math.hypot(ref[0], ref[1]);
+        if (refLen < 1.0) return Double.NaN;
+        double[] vec = toMetersVector(from, point, midLat);
+        return (vec[0] * ref[0] + vec[1] * ref[1]) / refLen;
     }
 
     /** 经纬度差换算成以中纬度为基准的近似平面米向量（东 x、北 y）。 */

@@ -13,6 +13,7 @@ import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
@@ -33,6 +34,7 @@ import com.amap.api.maps.CameraUpdateFactory;
 import com.amap.api.maps.MapsInitializer;
 import com.amap.api.maps.MapView;
 import com.amap.api.maps.model.LatLng;
+import com.amap.api.maps.model.Marker;
 import com.amap.api.maps.model.MarkerOptions;
 import com.amap.api.maps.model.MyLocationStyle;
 import com.amap.api.services.core.AMapException;
@@ -49,8 +51,10 @@ import com.amap.api.services.poisearch.PoiSearch;
 import java.text.Collator;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * 顺路地点管理页：内置高德地图，手动标记小区/大厦/商家。
@@ -79,6 +83,7 @@ public class PoiManageActivity extends AppCompatActivity
     private LatLng lastKnownLoc;
     private String lastKnownCity;
     private final Collator poiCollator = Collator.getInstance(Locale.CHINA);
+    private final Map<Long, Marker> markerByPoiId = new HashMap<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -101,6 +106,15 @@ public class PoiManageActivity extends AppCompatActivity
         aMap.setOnMapLongClickListener(latLng -> {
             lastTapPoint = latLng;
             regeocode(latLng);
+        });
+        // 点击地图上的已有标记点，直接打开编辑地名弹窗。
+        aMap.setOnMarkerClickListener(marker -> {
+            Object tag = marker.getObject();
+            if (tag instanceof Poi) {
+                showEditPoiDialog((Poi) tag);
+                return true;
+            }
+            return false;
         });
 
         searchInput = findViewById(R.id.poi_search_input);
@@ -386,9 +400,11 @@ public class PoiManageActivity extends AppCompatActivity
     private void showTapDialog(String hint, RegeocodeAddress address, LatLng point) {
         View view = getLayoutInflater().inflate(R.layout.dialog_mark_poi, null);
         EditText nameInput = view.findViewById(R.id.mark_name_input);
+        CheckBox noElevatorBox = view.findViewById(R.id.mark_no_elevator);
         TextView infoText = view.findViewById(R.id.mark_info_text);
         nameInput.setText(hint == null ? "" : hint);
         nameInput.setSelection(nameInput.getText().length());
+        noElevatorBox.setChecked(false);
         infoText.setText("省市区：" + regionText(address)
                 + "\n经纬度：" + String.format(Locale.CHINA, "%.6f, %.6f", point.latitude, point.longitude)
                 + "\n详细地址：" + safe(address.getFormatAddress()));
@@ -416,10 +432,109 @@ public class PoiManageActivity extends AppCompatActivity
                     poi.district = address.getDistrict();
                     poi.adcode = address.getAdCode();
                     poi.poiType = "";
+                    poi.noElevator = noElevatorBox.isChecked();
                     savePoi(poi);
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    /** 点击地图标记点：弹出地名编辑弹窗，支持改名、勾选无电梯和删除。 */
+    private void showEditPoiDialog(Poi poi) {
+        View view = getLayoutInflater().inflate(R.layout.dialog_mark_poi, null);
+        EditText nameInput = view.findViewById(R.id.mark_name_input);
+        CheckBox noElevatorBox = view.findViewById(R.id.mark_no_elevator);
+        TextView infoText = view.findViewById(R.id.mark_info_text);
+        TextView copyAddr = view.findViewById(R.id.mark_copy_addr);
+        nameInput.setText(poi.name);
+        nameInput.setSelection(nameInput.getText().length());
+        noElevatorBox.setChecked(poi.noElevator);
+        String region = poi.regionLabel();
+        infoText.setText((region.isEmpty() ? "" : "区域：" + region + "\n")
+                + "经纬度：" + String.format(Locale.CHINA, "%.6f, %.6f", poi.lat, poi.lng));
+        copyAddr.setVisibility(View.GONE);
+
+        new AlertDialog.Builder(this)
+                .setTitle("编辑地点")
+                .setView(view)
+                .setPositiveButton("保存", (dialog, which) -> {
+                    String newName = GeoMath.normalizeName(nameInput.getText().toString());
+                    boolean newNoElevator = noElevatorBox.isChecked();
+                    if (newName.isEmpty()) {
+                        Toast.makeText(this, "地点名称不能为空", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (newName.equals(poi.name) && newNoElevator == poi.noElevator) {
+                        return;
+                    }
+                    for (Poi p : cachedPois) {
+                        if (p.id != poi.id && newName.equals(p.name)) {
+                            Toast.makeText(this, "已存在同名地点：" + newName, Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                    }
+                    String oldName = poi.name;
+                    if (!db.updatePoi(poi.id, newName, newNoElevator)) {
+                        Toast.makeText(this, "保存失败，名称可能已存在", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    syncRenamedPrefIfMatched(oldName, newName);
+                    loadPois();
+                    Marker updated = markerByPoiId.get(poi.id);
+                    if (updated != null) {
+                        updated.showInfoWindow();
+                    }
+                    Toast.makeText(this, "已更新：" + newName + (newNoElevator ? " [无电梯]" : ""),
+                            Toast.LENGTH_SHORT).show();
+                })
+                .setNeutralButton("删除", (dialog, which) -> confirmDeletePoi(poi))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 若当前顺路偏好里选中的正好是刚改名的地点，同步刷新显示名称。 */
+    private void syncRenamedPrefIfMatched(String oldName, String newName) {
+        if (oldName == null || oldName.isEmpty()) return;
+        android.content.SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        android.content.SharedPreferences.Editor editor = prefs.edit();
+        boolean changed = false;
+        if (oldName.equals(prefs.getString(RoutePreferenceActivity.KEY_ROUTE_PICKUP_NAME, ""))) {
+            editor.putString(RoutePreferenceActivity.KEY_ROUTE_PICKUP_NAME, newName);
+            changed = true;
+        }
+        if (oldName.equals(prefs.getString(RoutePreferenceActivity.KEY_ROUTE_DELIVERY_NAME, ""))) {
+            editor.putString(RoutePreferenceActivity.KEY_ROUTE_DELIVERY_NAME, newName);
+            changed = true;
+        }
+        if (changed) {
+            editor.apply();
+            OrderMonitorService.routePrefsDirty = true;
+        }
+    }
+
+    private void confirmDeletePoi(Poi poi) {
+        new AlertDialog.Builder(this)
+                .setTitle("删除标记")
+                .setMessage("确定删除「" + poi.name + "」吗？删除后不可恢复。")
+                .setPositiveButton("删除", (dialog, which) -> {
+                    db.deletePoi(poi.id);
+                    loadPois();
+                    Toast.makeText(this, "已删除：" + poi.name, Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 点击下面列表行：平滑定位到地图对应标记并弹出名称气泡。 */
+    private void focusPoiOnMap(Poi poi) {
+        if (aMap == null || poi == null) return;
+        hideKeyboard();
+        LatLng target = new LatLng(poi.lat, poi.lng);
+        aMap.animateCamera(CameraUpdateFactory.newLatLngZoom(target, 17f));
+        Marker marker = markerByPoiId.get(poi.id);
+        if (marker != null) {
+            marker.showInfoWindow();
+        }
     }
 
     private Poi fromPoiItem(PoiItem item) {
@@ -495,24 +610,16 @@ public class PoiManageActivity extends AppCompatActivity
             View row = getLayoutInflater().inflate(R.layout.item_poi_row, poiList, false);
             TextView text = row.findViewById(R.id.poi_row_text);
             Button deleteBtn = row.findViewById(R.id.poi_row_delete);
-            text.setText(poi.name + "  " + poi.regionLabel() + "  "
-                    + String.format(Locale.CHINA, "%.5f, %.5f", poi.lat, poi.lng));
-            deleteBtn.setOnClickListener(v -> {
-                // 二次确认，防止误删。
-                new AlertDialog.Builder(this)
-                        .setTitle("删除标记")
-                        .setMessage("确定删除「" + poi.name + "」吗？删除后不可恢复。")
-                        .setPositiveButton("删除", (dialog, which) -> {
-                            db.deletePoi(poi.id);
-                            loadPois();
-                            Toast.makeText(this, "已删除：" + poi.name, Toast.LENGTH_SHORT).show();
-                        })
-                        .setNegativeButton("取消", null)
-                        .show();
-            });
+            String label = poi.name
+                    + (poi.noElevator ? "  [无电梯]" : "")
+                    + "  " + poi.regionLabel() + "  "
+                    + String.format(Locale.CHINA, "%.5f, %.5f", poi.lat, poi.lng);
+            text.setText(label);
+            row.setOnClickListener(v -> focusPoiOnMap(poi));
+            deleteBtn.setOnClickListener(v -> confirmDeletePoi(poi));
             poiList.addView(row);
         }
-        String summary = "已标记 " + cachedPois.size() + " 个地点（点选或长按地图标记，重复自动拦截）";
+        String summary = "已标记 " + cachedPois.size() + " 个地点（点击地图标记改名，点击列表定位）";
         if (!keyword.isEmpty()) {
             summary += "，当前显示 " + shown.size() + " 个";
         }
@@ -537,11 +644,19 @@ public class PoiManageActivity extends AppCompatActivity
     private void refreshMarkers() {
         if (aMap == null) return;
         aMap.clear();
+        markerByPoiId.clear();
         for (Poi poi : cachedPois) {
-            aMap.addMarker(new MarkerOptions()
+            String snippet = poi.noElevator
+                    ? "[无电梯] " + poi.regionLabel()
+                    : poi.regionLabel();
+            Marker marker = aMap.addMarker(new MarkerOptions()
                     .position(new LatLng(poi.lat, poi.lng))
                     .title(poi.name)
-                    .snippet(poi.regionLabel()));
+                    .snippet(snippet.trim()));
+            if (marker != null) {
+                marker.setObject(poi);
+                markerByPoiId.put(poi.id, marker);
+            }
         }
     }
 

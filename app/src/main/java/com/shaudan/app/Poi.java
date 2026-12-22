@@ -11,6 +11,7 @@ public class Poi {
     public String district;
     public String adcode;
     public String poiType;
+    public boolean noElevator;
     public long createdAt;
 
     /** 展示用的行政区标签：区县 > 城市 > 省份。 */

@@ -101,7 +101,30 @@ public class PoiPickerActivity extends AppCompatActivity
         } catch (AMapException e) {
             Toast.makeText(this, "反查服务初始化失败", Toast.LENGTH_SHORT).show();
         }
-        autoLocateOnOpen();
+        Intent launch = getIntent();
+        String initName = launch != null ? launch.getStringExtra(EXTRA_NAME) : null;
+        double initLat = launch != null ? launch.getDoubleExtra(EXTRA_LAT, Double.NaN) : Double.NaN;
+        double initLng = launch != null ? launch.getDoubleExtra(EXTRA_LNG, Double.NaN) : Double.NaN;
+        if (!Double.isNaN(initLat) && !Double.isNaN(initLng)) {
+            LatLng target = new LatLng(initLat, initLng);
+            selectedPoint = target;
+            aMap.clear();
+            aMap.addMarker(new MarkerOptions().position(target)
+                    .title(TextUtils.isEmpty(initName) ? "当前位置" : initName));
+            aMap.moveCamera(CameraUpdateFactory.newLatLngZoom(target, 16f));
+            if (!TextUtils.isEmpty(initName)) {
+                searchInput.setText(initName);
+                nameInput.setText(initName);
+            }
+            infoText.setText(String.format(Locale.CHINA, "%.6f, %.6f", initLat, initLng));
+            panel.setVisibility(View.VISIBLE);
+        } else {
+            if (!TextUtils.isEmpty(initName)) {
+                searchInput.setText(initName);
+                nameInput.setText(initName);
+            }
+            autoLocateOnOpen();
+        }
     }
 
     private void selectPoint(LatLng latLng) {

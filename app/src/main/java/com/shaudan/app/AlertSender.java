@@ -26,20 +26,20 @@ public final class AlertSender {
         String message = describe(pickup, delivery) + "，价格" + formatPrice(priceCents);
         String title = "💰高价单！";
         if (floor > 0) {
-            message = message + "，⚠️" + floor + "楼步梯（无电梯）";
-            title = "💰高价单（高楼层）！";
+            message = message + "，⚠️" + floor + "楼·高层无电梯";
+            title = "💰高价单（高层无电梯）！";
         }
         notify(context, title, message);
         AudioAlertPlayer.startHighPrice(context.getApplicationContext(), pickup, delivery);
     }
 
-    /** floor 大于 0 时表示高楼层（步梯），在提醒中特别标注。 */
+    /** floor 大于 0 时表示高层无电梯，在提醒中特别标注。 */
     public static void send(Context context, int pickup, int delivery, int floor) {
         String message = describe(pickup, delivery);
         String title = "有新订单！";
         if (floor > 0) {
-            message = message + "，⚠️" + floor + "楼步梯（无电梯）";
-            title = "有新订单（高楼层）！";
+            message = message + "，⚠️" + floor + "楼·高层无电梯";
+            title = "有新订单（高层无电梯）！";
         }
         notify(context, title, message);
         AudioAlertPlayer.start(context.getApplicationContext(), pickup, delivery);
@@ -48,6 +48,17 @@ public final class AlertSender {
     /** 顺路单提醒：与设置好的希望取货/送货地址比对通过，突出顺路。priceCents 传 -1 表示非高价单。 */
     public static void sendRoute(Context context, int pickup, int delivery, int floor,
                                  int priceCents, String routeDetail) {
+        sendRoute(context, pickup, delivery, floor, priceCents, routeDetail, null, null);
+    }
+
+    public static void sendRoute(Context context, int pickup, int delivery, int floor,
+                                 int priceCents, String routeDetail, String deliveryAddress) {
+        sendRoute(context, pickup, delivery, floor, priceCents, routeDetail, deliveryAddress, null);
+    }
+
+    public static void sendRoute(Context context, int pickup, int delivery, int floor,
+                                 int priceCents, String routeDetail, String deliveryAddress,
+                                 String preResolvedCommunity) {
         String message = describe(pickup, delivery);
         if (priceCents >= 0) {
             message = message + "，价格" + formatPrice(priceCents);
@@ -57,17 +68,19 @@ public final class AlertSender {
         }
         String title = priceCents >= 0 ? "💰顺路高价单！" : "🚗顺路单！";
         if (floor > 0) {
-            message = message + "，⚠️" + floor + "楼步梯（无电梯）";
-            title = "🚗顺路单（高楼层）！";
+            message = message + "，⚠️" + floor + "楼·高层无电梯";
+            title = priceCents >= 0 ? "💰顺路高价单（高层无电梯）！" : "🚗顺路单（高层无电梯）！";
         }
         notify(context, title, message);
-        AudioAlertPlayer.start(context.getApplicationContext(), pickup, delivery);
+        AudioAlertPlayer.startRoute(context.getApplicationContext(), pickup, delivery,
+                deliveryAddress, preResolvedCommunity, floor);
     }
 
     private static void notify(Context context, String title, String message) {
         context.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
                 .edit()
                 .putString(MainActivity.KEY_ALERT_MESSAGE, message)
+                .putString(MainActivity.KEY_ALERT_TITLE, title)
                 .putLong(MainActivity.KEY_ALERT_TIME, System.currentTimeMillis())
                 .apply();
         ensureChannel(context);
@@ -75,6 +88,7 @@ public final class AlertSender {
                 .setSmallIcon(R.drawable.ic_launcher)
                 .setContentTitle(title)
                 .setContentText(message)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(message))
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setSilent(true)

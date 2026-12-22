@@ -22,6 +22,7 @@ public class VoiceGrabController {
         void onGrabCommand();
         void onNavigateCommand();
         void onBackCommand();
+        void onSetRouteDeliveryCommand();
     }
 
     private static final String TAG = "ShaudanVoice";
@@ -30,6 +31,15 @@ public class VoiceGrabController {
     /** 识别器无任何回调（含静音时的 RMS 回调）超过该时长，判定监听已死，重建识别器。 */
     private static final long RECOGNIZER_IDLE_TIMEOUT_MS = 10_000L;
     private static final long WATCHDOG_INTERVAL_MS = 4_000L;
+    private static final Transliterator HAN_TO_LATIN = createHanToLatin();
+
+    private static Transliterator createHanToLatin() {
+        try {
+            return Transliterator.getInstance("Han-Latin");
+        } catch (Throwable e) {
+            return null;
+        }
+    }
 
     private final Context appContext;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -40,6 +50,7 @@ public class VoiceGrabController {
     private long lastGrabAt;
     private long lastNavigateAt;
     private long lastBackAt;
+    private long lastSetRouteAt;
     private long lastVoiceActivityAt;
     private int consecutiveErrors;
     private long lastErrorAt;
@@ -200,6 +211,14 @@ public class VoiceGrabController {
                 if (listener != null) listener.onBackCommand();
             }
         }
+        // 「设为顺路 / 顺路目标 / 同步顺路」→ 把当前详情页送货地址设为顺路目标
+        if (isSetRouteDeliveryKeyword(matches)) {
+            long now = System.currentTimeMillis();
+            if (now - lastSetRouteAt >= GRAB_COOLDOWN_MS) {
+                lastSetRouteAt = now;
+                if (listener != null) listener.onSetRouteDeliveryCommand();
+            }
+        }
         if (isFinal && running) restart();
     }
 
@@ -215,15 +234,11 @@ public class VoiceGrabController {
     /** 语音识别经常把「抢」听成同音字，这里按拼音 qiang 匹配，再加常见字兜底。 */
     private static boolean isGrabKeyword(String text) {
         if (text == null) return false;
-        // 抢/强/枪/墙/呛/腔/羌/锵 → qiang；干/感/赶/敢/肝/甘/杆/竿 → gan
+        // 只匹配 qiang 音（抢/强/枪/墙/呛/腔/羌/锵），不再匹配 gan 音，避免日常说话误触发抢单。
         return text.contains("抢") || text.contains("强") || text.contains("枪")
                 || text.contains("墙") || text.contains("呛") || text.contains("腔")
                 || text.contains("羌") || text.contains("锵")
-                || text.contains("干") || text.contains("感") || text.contains("赶")
-                || text.contains("敢") || text.contains("肝") || text.contains("甘")
-                || text.contains("杆") || text.contains("竿")
-                || pinyinHasSyllable(text, "qiang")
-                || pinyinHasSyllable(text, "gan");
+                || pinyinHasSyllable(text, "qiang");
     }
 
     /** 任一候选命中即视为喊了「导航/跑单」。 */
@@ -267,34 +282,58 @@ public class VoiceGrabController {
                 || pinyinContains(text, "huitui");
     }
 
+    /** 任一候选命中即视为喊了「设为顺路 / 顺路目标」。 */
+    private static boolean isSetRouteDeliveryKeyword(ArrayList<String> matches) {
+        if (matches == null) return false;
+        for (String text : matches) {
+            if (isSetRouteDeliveryKeyword(text)) return true;
+        }
+        return false;
+    }
+
+    /** 设顺路目标命令：避免匹配单独的“顺路”，防止 TTS 播报“顺路单”自触发。 */
+    private static boolean isSetRouteDeliveryKeyword(String text) {
+        if (text == null) return false;
+        return text.contains("设为顺路") || text.contains("设顺路") || text.contains("设置顺路")
+                || text.contains("顺路目标") || text.contains("顺路地址") || text.contains("送货目标")
+                || text.contains("同步顺路") || text.contains("按这单") || text.contains("设目标")
+                || pinyinContains(text, "sheweishunlu")
+                || pinyinContains(text, "sheshunlu")
+                || pinyinContains(text, "shezhishunlu")
+                || pinyinContains(text, "shunlumubiao")
+                || pinyinContains(text, "shunludizhi")
+                || pinyinContains(text, "songhuomubiao")
+                || pinyinContains(text, "tongbushunlu")
+                || pinyinContains(text, "shemubiao");
+    }
+
     /** 双音节命令：整句转拼音后去掉声调/空格，匹配完整拼音串（「道航」→daohang）。 */
     private static boolean pinyinContains(String text, String syllable) {
-        try {
-            Transliterator transliterator = Transliterator.getInstance("Han-Latin");
-            String latin = transliterator.transliterate(text);
-            String decomposed = Normalizer.normalize(latin, Normalizer.Form.NFD)
-                    .replaceAll("\\p{M}+", "").toLowerCase(Locale.ROOT)
-                    .replaceAll("[^a-z]", "");
-            return decomposed.contains(syllable);
-        } catch (Throwable e) {
-            return text.contains(syllable);
-        }
+        String plain = toPlainLatin(text);
+        if (plain == null) return text.contains(syllable);
+        return plain.replaceAll("[^a-z]", "").contains(syllable);
     }
 
     /** 转拼音后按音节精确匹配，避免“方案(fang-an)/单干”这类拼音字符串带 gan 但并非 gan 音节的误伤。 */
     private static boolean pinyinHasSyllable(String text, String syllable) {
+        String plain = toPlainLatin(text);
+        if (plain == null) return text.contains(syllable);
+        for (String part : plain.split("[^a-z]+")) {
+            if (part.equals(syllable)) return true;
+        }
+        return false;
+    }
+
+    /** 将中文转为去声调的小写拼音串，转换器不可用时返回 null。 */
+    private static String toPlainLatin(String text) {
+        if (HAN_TO_LATIN == null) return null;
         try {
-            Transliterator transliterator = Transliterator.getInstance("Han-Latin");
-            String latin = transliterator.transliterate(text);
-            // 去掉声调符号（qiǎng → qiang），再统一小写
-            String decomposed = Normalizer.normalize(latin, Normalizer.Form.NFD)
-                    .replaceAll("\\p{M}+", "").toLowerCase(Locale.ROOT);
-            for (String part : decomposed.split("[^a-z]+")) {
-                if (part.equals(syllable)) return true;
-            }
-            return false;
+            String latin = HAN_TO_LATIN.transliterate(text);
+            return Normalizer.normalize(latin, Normalizer.Form.NFD)
+                    .replaceAll("\\p{M}+", "")
+                    .toLowerCase(Locale.ROOT);
         } catch (Throwable e) {
-            return text.contains(syllable);
+            return null;
         }
     }
 

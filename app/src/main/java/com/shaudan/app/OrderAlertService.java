@@ -7,10 +7,16 @@ import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
+import android.util.Log;
 
-
+import java.util.ArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class OrderAlertService extends NotificationListenerService {
+
+    private static final String TAG = "Shaudan";
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
 
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
@@ -22,21 +28,15 @@ public class OrderAlertService extends NotificationListenerService {
         String text = extractText(sbn);
         if (text.isEmpty()) return;
 
-        int[] card = OrderParser.parseFirstCard(text);
-        if (card == null) return;
-        int priceCents = OrderParser.parsePrice(text);
-        int pickupLimit = prefs.getInt(MainActivity.KEY_PICKUP_THRESHOLD, MainActivity.DEFAULT_PICKUP_THRESHOLD);
-        int deliveryLimit = prefs.getInt(MainActivity.KEY_DELIVERY_THRESHOLD, MainActivity.DEFAULT_DELIVERY_THRESHOLD);
-        int highPriceFen = prefs.getInt(MainActivity.KEY_HIGH_PRICE_THRESHOLD_FEN, MainActivity.DEFAULT_HIGH_PRICE_FEN);
-        if (card[1] > deliveryLimit) return;
-        boolean withinPickup = card[0] <= pickupLimit;
-        boolean highPrice = priceCents >= 0 && priceCents >= highPriceFen;
-        if (!withinPickup && !highPrice) return;
-        if (highPrice) {
-            AlertSender.sendHighPrice(this, card[0], card[1], priceCents, 0);
-        } else {
-            AlertSender.send(this, card[0], card[1]);
-        }
+        executor.execute(() -> OrderEvaluator.get(this).evaluateCard(
+                text, new ArrayList<>(), null, 0, prefs, "通知订单",
+                msg -> Log.d(TAG, msg)));
+    }
+
+    @Override
+    public void onDestroy() {
+        super.onDestroy();
+        executor.shutdown();
     }
 
     private boolean isTargetApp(String pkg) {

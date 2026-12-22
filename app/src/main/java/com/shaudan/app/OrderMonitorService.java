@@ -30,7 +30,6 @@ import androidx.core.app.ServiceCompat;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
-import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
@@ -40,9 +39,8 @@ public class OrderMonitorService extends AccessibilityService {
     private static final String TAG = "Shaudan";
     public static volatile OrderMonitorService instance;
     private static final long DEBOUNCE_MS = 80;
-    private static final long MIN_ALERT_INTERVAL_MS = 3_000;
     private static final int MAX_TEXT_LENGTH = 8000;
-    private static final int MAX_DEPTH = 30;
+    private static final int MAX_DEPTH = 60;
     private static final long POLL_INTERVAL_MS = 1_500;
     /** 自动刷新间隔随机取值，避免固定频率触发风控；区间在界面设置，默认 4~20 秒。 */
     /** 有新订单提醒后，暂停自动刷新这么久，把屏幕留给用户点抢单。 */
@@ -55,8 +53,6 @@ public class OrderMonitorService extends AccessibilityService {
     private static final String[] TAB_LABELS = {"待抢单", "待取货", "待送达", "已送达", "已取消", "全部"};
     /** 已接单任务页的特征词：出现这些词说明不是待抢单列表，禁止自动刷新。 */
     private static final String[] TASK_MARKERS = {"订单号", "去取货", "去送达", "确认送达", "开始配送", "上报异常", "联系商家", "导航", "地图", "定位"};
-    /** 地址达到这个楼层及以上时，在提醒中特别标注步梯高楼层。 */
-    private static final int STAIR_FLOOR_ALERT = 6;
     private static final int FOREGROUND_NOTIFICATION_ID = 1002;
     private static final int WATCHDOG_REQUEST_CODE = 1003;
     private static final long WATCHDOG_INTERVAL_MS = 15 * 60 * 1000L;
@@ -76,6 +72,13 @@ public class OrderMonitorService extends AccessibilityService {
 
     private final StringBuilder textBuilder = new StringBuilder();
     private final List<Integer> charTops = new ArrayList<>();
+    private final List<OrderParser.ScreenTextSpan> screenTextSpans = new ArrayList<>();
+    /** 匹配按钮文字：抢2单 / 抢3单 等合单按钮。 */
+    private static final java.util.regex.Pattern GRAB_MULTI_BUTTON =
+            java.util.regex.Pattern.compile("抢\\d+单");
+    /** 匹配纯距离节点（如 "814\nm"、"2.3\nkm"、"650m"）。 */
+    private static final java.util.regex.Pattern DISTANCE_NODE =
+            java.util.regex.Pattern.compile("\\d+(?:\\.\\d+)?\\s*(?:km|公里|千米|米|m)", java.util.regex.Pattern.CASE_INSENSITIVE);
     private final List<Rect> tabBarCandidates = new ArrayList<>();
     /** 选中 tab 的下划指示条候选。 */
     private final List<Rect> tabIndicatorCandidates = new ArrayList<>();
@@ -91,7 +94,6 @@ public class OrderMonitorService extends AccessibilityService {
     private int tabBarBottom = -1;
     private VoiceGrabController voiceGrabController;
 
-    private volatile long lastAlertAt;
     private volatile long lastRefreshAt;
     private volatile long nextRefreshAt;
     private volatile long lastScreenChangedAt;
@@ -99,14 +101,11 @@ public class OrderMonitorService extends AccessibilityService {
     private volatile long lastGrabClickAt;
     private volatile boolean userTouching;
     private volatile boolean onActiveOrderList;
-    private final List<String> recentOrderFingerprints = new ArrayList<>();
-    private final List<String> recentRouteRejectedFingerprints = new ArrayList<>();
     private String lastScreenFingerprint;
     private boolean baselineReady;
     public static volatile boolean baselineDirty;
     /** 顺路偏好设置变更（保存/清除）后置为 true，清空顺路过滤去重记录。 */
     public static volatile boolean routePrefsDirty;
-    private RouteGeocoder routeGeocoder;
     private String lastPollState;
 
     private void pollLog(String state) {
@@ -119,6 +118,7 @@ public class OrderMonitorService extends AccessibilityService {
     public void onCreate() {
         super.onCreate();
         instance = this;
+        AudioAlertPlayer.initTts(this);
         mainHandler.postDelayed(periodicScan, POLL_INTERVAL_MS);
     }
 
@@ -227,6 +227,11 @@ public class OrderMonitorService extends AccessibilityService {
                 @Override
                 public void onBackCommand() {
                     goBack();
+                }
+
+                @Override
+                public void onSetRouteDeliveryCommand() {
+                    setDeliveryTargetFromCurrentScreen();
                 }
             });
         }
@@ -496,7 +501,7 @@ public class OrderMonitorService extends AccessibilityService {
 
     /** 只收集屏幕文字和字符坐标，不触碰轮询用的 tab/标记状态。 */
     private void collectTextOnly(AccessibilityNodeInfo node, int depth, StringBuilder out, List<Integer> tops) {
-        if (node == null || depth > MAX_DEPTH) return;
+        if (node == null || depth > MAX_DEPTH || !node.isVisibleToUser()) return;
         CharSequence nodeText = node.getText();
         CharSequence nodeDesc = node.getContentDescription();
         if (nodeText != null && nodeText.length() > 0) {
@@ -514,6 +519,114 @@ public class OrderMonitorService extends AccessibilityService {
         for (int i = 0; i < node.getChildCount(); i++) {
             collectTextOnly(node.getChild(i), depth + 1, out, tops);
         }
+    }
+
+    /** 只收集带坐标的文本片段，用于详情页快捷设置顺路送货地址。 */
+    private void collectSpansOnly(AccessibilityNodeInfo node, int depth,
+                                  List<OrderParser.ScreenTextSpan> out) {
+        if (node == null || depth > MAX_DEPTH || !node.isVisibleToUser()) return;
+        CharSequence nodeText = node.getText();
+        CharSequence nodeDesc = node.getContentDescription();
+        Rect bounds = null;
+        if (nodeText != null && nodeText.length() > 0) {
+            String s = nodeText.toString().trim();
+            if (!s.isEmpty()) {
+                bounds = new Rect();
+                node.getBoundsInScreen(bounds);
+                out.add(new OrderParser.ScreenTextSpan(s, bounds.left, bounds.top, bounds.right, bounds.bottom));
+            }
+        }
+        if (nodeDesc != null && nodeDesc.length() > 0) {
+            String s = nodeDesc.toString().trim();
+            if (!s.isEmpty()) {
+                if (bounds == null) {
+                    bounds = new Rect();
+                    node.getBoundsInScreen(bounds);
+                }
+                out.add(new OrderParser.ScreenTextSpan(s, bounds.left, bounds.top, bounds.right, bounds.bottom));
+            }
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            collectSpansOnly(node.getChild(i), depth + 1, out);
+        }
+    }
+
+    /** 从当前蜂鸟订单详情页提取送货地址并设置为顺路目标（同时记录到 4 个历史槽位）。 */
+    public void setDeliveryTargetFromCurrentScreen() {
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) {
+                FloatingStatus.showFeedback(this, "请先打开蜂鸟订单详情页", 0xCCB71C1C, 2600L);
+                return;
+            }
+            CharSequence pkg = root.getPackageName();
+            if (pkg == null || !isTargetApp(pkg.toString())) {
+                FloatingStatus.showFeedback(this, "请先打开蜂鸟订单详情页", 0xCCB71C1C, 2600L);
+                return;
+            }
+            List<OrderParser.ScreenTextSpan> spans = new ArrayList<>();
+            collectSpansOnly(root, 0, spans);
+            String deliveryAddr = OrderParser.parseDetailDeliveryAddress(spans);
+            if (deliveryAddr == null) {
+                String[] cardAddrs = OrderParser.parseFirstCardAddresses(spans);
+                if (cardAddrs != null && cardAddrs[1] != null) {
+                    deliveryAddr = OrderParser.stripLongNoteParentheticals(cardAddrs[1]);
+                }
+            }
+            if (deliveryAddr == null || deliveryAddr.isEmpty()) {
+                StringBuilder dump = new StringBuilder();
+                int limit = Math.min(spans.size(), 20);
+                for (int i = 0; i < limit; i++) {
+                    OrderParser.ScreenTextSpan sp = spans.get(i);
+                    dump.append("[").append(sp.left).append(",").append(sp.top).append("]")
+                            .append(sp.text).append(" | ");
+                }
+                Log.d(TAG, "详情页未能提取送货地址，spans=" + dump);
+                FloatingStatus.showFeedback(this, "未识别到送货地址，请确认在订单详情页", 0xCCB71C1C, 3000L);
+                return;
+            }
+            final String resolvedTarget = deliveryAddr;
+            FloatingStatus.showFeedback(this, "⏳ 正在解析：" + abbreviate(resolvedTarget, 10),
+                    0xEEFB8C00, 0L);
+            executor.execute(() -> {
+                RouteGeocoder geocoder = new RouteGeocoder(this);
+                RouteMatcher.GeoPoint point = geocoder.resolve(resolvedTarget);
+                if (point == null) {
+                    mainHandler.post(() -> {
+                        FloatingStatus.showFeedback(this,
+                                "地址解析失败：" + abbreviate(resolvedTarget, 12),
+                                0xCCB71C1C, 3500L);
+                        Toast.makeText(this, "地址解析失败：" + resolvedTarget, Toast.LENGTH_SHORT).show();
+                    });
+                    return;
+                }
+                SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+                SharedPreferences.Editor editor = prefs.edit()
+                        .putString(RoutePreferenceActivity.KEY_ROUTE_DELIVERY_NAME, resolvedTarget)
+                        .putFloat(RoutePreferenceActivity.KEY_ROUTE_DELIVERY_LAT, (float) point.lat)
+                        .putFloat(RoutePreferenceActivity.KEY_ROUTE_DELIVERY_LNG, (float) point.lng);
+                if (TextUtils.isEmpty(prefs.getString(RoutePreferenceActivity.KEY_ROUTE_PICKUP_NAME, ""))) {
+                    editor.putBoolean(RoutePreferenceActivity.KEY_ROUTE_USE_CUSTOM_PICKUP, false);
+                    RiderLocation.get(this).ensureStarted();
+                }
+                editor.apply();
+                routePrefsDirty = true;
+                mainHandler.post(() -> {
+                    FloatingStatus.showFeedback(this,
+                            "✅ 已设顺路送货：" + abbreviate(resolvedTarget, 12),
+                            0xEE2E7D32, 3500L);
+                    Toast.makeText(this, "已设为顺路送货目标：" + resolvedTarget, Toast.LENGTH_SHORT).show();
+                });
+            });
+        } catch (Exception e) {
+            Log.d(TAG, "详情页设置顺路目标失败: " + e);
+            FloatingStatus.showFeedback(this, "设置顺路目标异常", 0xCCB71C1C, 2600L);
+        }
+    }
+
+    private static String abbreviate(String s, int maxChars) {
+        if (s == null || s.length() <= maxChars) return s == null ? "" : s;
+        return s.substring(0, maxChars) + "…";
     }
 
     private static String join(List<String> parts, String separator) {
@@ -678,15 +791,19 @@ public class OrderMonitorService extends AccessibilityService {
         onActiveOrderList = false;
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null) {
+            FloatingStatus.setDetailAction(this, false, null);
             pollLog("轮询: root为空");
             return;
         }
         CharSequence rootPkg = root.getPackageName();
         if (rootPkg == null) {
+            FloatingStatus.setDetailAction(this, false, null);
             pollLog("轮询: 前台包名为空");
             return;
         }
         if (!isTargetApp(rootPkg.toString())) {
+            FloatingStatus.setDetailAction(this, false, null, null);
+            FloatingStatus.hideRouteBadge(this);
             pollLog("轮询跳过: 前台=" + rootPkg);
             return;
         }
@@ -700,9 +817,19 @@ public class OrderMonitorService extends AccessibilityService {
         tabIndicatorCandidates.clear();
         textBuilder.setLength(0);
         charTops.clear();
+        screenTextSpans.clear();
         collect(root, 0);
         resolveTabBar();
+        boolean onDetail = (tabBarTop < 0 || tabBarBottom < 0)
+                && OrderParser.isOrderDetailPage(textBuilder.toString());
+        if (onDetail) {
+            String label = OrderParser.detailPageLabel(textBuilder.toString());
+            FloatingStatus.setDetailAction(this, true, label, this::setDeliveryTargetFromCurrentScreen);
+        } else {
+            FloatingStatus.setDetailAction(this, false, null, null);
+        }
         if (!isGrabPage()) {
+            FloatingStatus.hideRouteBadge(this);
             String reason = selectedTab == null ? "未识别到待抢单页" : "当前页签: " + selectedTab;
             if (hasTaskMarker) reason += " (任务页)";
             pollLog("跳过: " + reason);
@@ -715,9 +842,10 @@ public class OrderMonitorService extends AccessibilityService {
         }
         Log.d(TAG, "屏幕文字(" + text.length() + "字): " + text.substring(0, Math.min(text.length(), 300)));
         List<Integer> tops = new ArrayList<>(charTops);
+        List<OrderParser.ScreenTextSpan> spans = new ArrayList<>(screenTextSpans);
         updateScreenChange(text);
         onActiveOrderList = true;
-        executor.execute(() -> handleText(text, tops));
+        executor.execute(() -> handleText(text, tops, spans));
     }
 
     /** 判定当前是否为「待抢单」列表页。
@@ -808,15 +936,6 @@ public class OrderMonitorService extends AccessibilityService {
         return 2;
     }
 
-    /** 记录最近提醒过的订单指纹（最多10个），防止同一订单被挤下去又回到顶部时重复提醒。 */
-    private void rememberOrder(String fingerprint) {
-        recentOrderFingerprints.remove(fingerprint);
-        recentOrderFingerprints.add(0, fingerprint);
-        while (recentOrderFingerprints.size() > 10) {
-            recentOrderFingerprints.remove(recentOrderFingerprints.size() - 1);
-        }
-    }
-
     private void updateScreenChange(String text) {
         String fingerprint = text.substring(0, Math.min(text.length(), 200));
         if (!fingerprint.equals(lastScreenFingerprint)) {
@@ -833,7 +952,7 @@ public class OrderMonitorService extends AccessibilityService {
         long now = System.currentTimeMillis();
         if (userTouching) return;
         if (now - lastUserTouchAt < USER_TOUCH_COOLDOWN_MS) return;
-        if (now - lastAlertAt < AUTO_REFRESH_PAUSE_AFTER_ALERT_MS) return;
+        if (now - OrderEvaluator.get(this).getLastAlertAt() < AUTO_REFRESH_PAUSE_AFTER_ALERT_MS) return;
         if (now - lastScreenChangedAt < STABLE_BEFORE_REFRESH_MS) return;
         if (nextRefreshAt == 0L) nextRefreshAt = now + randomRefreshDelay();
         if (now < nextRefreshAt) return;
@@ -916,10 +1035,20 @@ public class OrderMonitorService extends AccessibilityService {
         textBuilder.append(text).append(' ');
     }
 
+    private void appendNodeSpan(CharSequence text, AccessibilityNodeInfo node) {
+        if (text == null || text.length() == 0) return;
+        String s = text.toString().trim();
+        if (s.isEmpty()) return;
+        Rect bounds = new Rect();
+        node.getBoundsInScreen(bounds);
+        screenTextSpans.add(new OrderParser.ScreenTextSpan(s, bounds.left, bounds.top, bounds.right, bounds.bottom));
+    }
+
     /** 根据页面文字标记当前页面类型，避免依赖不可靠的 tab 选中状态。 */
     private void noteContentMarkers(CharSequence text) {
         String s = text.toString().trim();
-        if (s.equals("抢单") || s.equals("抢") || s.equals("接受转单")) {
+        if (s.equals("抢单") || s.equals("抢") || s.equals("接受转单")
+                || GRAB_MULTI_BUTTON.matcher(s).matches()) {
             hasGrabButton = true;
             return;
         }
@@ -928,7 +1057,7 @@ public class OrderMonitorService extends AccessibilityService {
             return;
         }
         if (s.contains("分钟内")) hasTimeWindow = true;
-        if (s.contains("km")) hasDistanceKm = true;
+        if (s.contains("km") || DISTANCE_NODE.matcher(s).matches()) hasDistanceKm = true;
         for (String marker : TASK_MARKERS) {
             if (s.contains(marker)) {
                 hasTaskMarker = true;
@@ -962,11 +1091,12 @@ public class OrderMonitorService extends AccessibilityService {
     }
 
     private void collect(AccessibilityNodeInfo node, int depth) {
-        if (node == null || depth > MAX_DEPTH) return;
+        if (node == null || depth > MAX_DEPTH || !node.isVisibleToUser()) return;
         detectTab(node);
         Rect r = new Rect();
         node.getBoundsInScreen(r);
         int w = getResources().getDisplayMetrics().widthPixels;
+        int h = getResources().getDisplayMetrics().heightPixels;
         // 底部 tab 栏特征：可点击、高度 50~180、宽度不小于屏宽1/4、位于屏幕上段。
         if (node.isClickable() && r.height() >= 50 && r.height() <= 180
                 && r.width() >= w / 4 && r.top >= 150 && r.top <= 450) {
@@ -977,180 +1107,52 @@ public class OrderMonitorService extends AccessibilityService {
             // 选中 tab 的下划指示条：非可点击的小横条，随当前 tab 移动。
             tabIndicatorCandidates.add(new Rect(r));
         }
-        CharSequence nodeText = node.getText();
-        CharSequence nodeDesc = node.getContentDescription();
-        // 即使文本已超长，也要继续识别tab，避免任务页因文字过长丢失底部栏信息。
-        if (textBuilder.length() < MAX_TEXT_LENGTH) {
+        // 只收集当前屏幕可见区域内的节点，避免 ViewPager 离屏缓存的待取货/待送达页面被误扫。
+        boolean onScreen = r.right > 0 && r.left < w && r.bottom > 0 && r.top < h;
+        if (onScreen && textBuilder.length() < MAX_TEXT_LENGTH) {
+            CharSequence nodeText = node.getText();
+            CharSequence nodeDesc = node.getContentDescription();
             appendNodeText(nodeText, node);
             appendNodeText(nodeDesc, node);
+            appendNodeSpan(nodeText, node);
+            appendNodeSpan(nodeDesc, node);
         }
         for (int i = 0; i < node.getChildCount(); i++) {
             collect(node.getChild(i), depth + 1);
         }
     }
 
-    private void handleText(String text, List<Integer> tops) {
+    /** 最多判定待抢单列表的前 N 个订单（含合单拆出的子单）。 */
+    private static final int MAX_CARDS_TO_CHECK = 4;
+
+    private void handleText(String text, List<Integer> tops, List<OrderParser.ScreenTextSpan> spans) {
         SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
         if (!prefs.getBoolean(MainActivity.KEY_STARTED, false)) return;
-        int[] card = OrderParser.parseFirstCard(text, tops);
-        int floor = OrderParser.parseFloor(text, tops);
-        Log.d(TAG, "楼层解析结果: " + floor);
-        if (card == null) {
+        int cardCount = OrderParser.cardCount(text, tops);
+        if (cardCount == 0) {
             pollLog("未解析到距离");
             return;
         }
-        int priceCents = OrderParser.parsePrice(text, tops);
-        String cardFingerprint = OrderParser.firstCardFingerprint(text, tops);
-        pollLog("首单: 取货" + card[0] + "米 送货" + card[1] + "米 价格" + priceCents + "分");
-        int pickupLimit = prefs.getInt(MainActivity.KEY_PICKUP_THRESHOLD, MainActivity.DEFAULT_PICKUP_THRESHOLD);
-        int deliveryLimit = prefs.getInt(MainActivity.KEY_DELIVERY_THRESHOLD, MainActivity.DEFAULT_DELIVERY_THRESHOLD);
-        int highPriceFen = prefs.getInt(MainActivity.KEY_HIGH_PRICE_THRESHOLD_FEN, MainActivity.DEFAULT_HIGH_PRICE_FEN);
+        OrderEvaluator evaluator = OrderEvaluator.get(this);
         if (baselineDirty) {
             baselineDirty = false;
-            recentOrderFingerprints.clear();
+            evaluator.clearAlertedHistory();
             Log.d(TAG, "阈值已修改，清空去重记录重新评估");
         }
         if (routePrefsDirty) {
             routePrefsDirty = false;
-            recentRouteRejectedFingerprints.clear();
+            evaluator.clearRouteRejectedHistory();
             Log.d(TAG, "顺路偏好已变更，清空顺路过滤记录重新评估");
         }
         if (!baselineReady) {
             baselineReady = true;
-            Log.d(TAG, "首次扫描，建立基线");
+            Log.d(TAG, "首次扫描，建立基线（共" + cardCount + "张卡）");
             return;
         }
-        String signature = cardFingerprint;
-        if (recentOrderFingerprints.contains(signature)) {
-            Log.d(TAG, "首单已在近期提醒过，跳过重复提醒");
-            return;
+        int checkCount = Math.min(cardCount, MAX_CARDS_TO_CHECK);
+        for (int i = 0; i < checkCount; i++) {
+            evaluator.evaluateCard(text, tops, spans, i, prefs, null, this::pollLog);
         }
-        boolean withinDelivery = card[1] <= deliveryLimit;
-        if (!withinDelivery) return;
-        boolean withinPickup = card[0] <= pickupLimit;
-        boolean highPrice = priceCents >= 0 && priceCents >= highPriceFen;
-        if (!withinPickup && !highPrice) return;
-        boolean routeFiltered = !TextUtils.isEmpty(
-                prefs.getString(RoutePreferenceActivity.KEY_ROUTE_PICKUP_NAME, ""));
-        String routeDetail = "";
-        if (routeFiltered) {
-            if (recentRouteRejectedFingerprints.contains(signature)) {
-                Log.d(TAG, "首单已被顺路过滤拦截过，跳过重复解析");
-                return;
-            }
-            RouteCheckResult rc = routeCheck(text, tops);
-            if (!rc.matched) {
-                rememberRouteRejected(signature);
-                pollLog("顺路过滤拦截: " + rc.reason);
-                return;
-            }
-            routeDetail = rc.detail;
-        }
-        rememberOrder(signature);
-        long now = System.currentTimeMillis();
-        if (now - lastAlertAt < MIN_ALERT_INTERVAL_MS) return;
-        lastAlertAt = now;
-        boolean highFloor = floor >= STAIR_FLOOR_ALERT;
-        if (routeFiltered) {
-            Log.d(TAG, "新订单且符合顺路条件，触发提醒: 取货" + card[0] + "米 送货" + card[1] + "米"
-                    + " 顺路详情: " + routeDetail
-                    + (highFloor ? " 高楼层" + floor + "楼" : ""));
-            AlertSender.sendRoute(this, card[0], card[1], highFloor ? floor : 0,
-                    highPrice ? priceCents : -1, routeDetail);
-        } else if (highPrice) {
-            Log.d(TAG, "新订单且为高价单，重点提醒: 取货" + card[0] + "米 送货" + card[1] + "米 价格"
-                    + priceCents + "分" + (highFloor ? " 高楼层" + floor + "楼" : ""));
-            AlertSender.sendHighPrice(this, card[0], card[1], priceCents, highFloor ? floor : 0);
-        } else {
-            Log.d(TAG, "新订单且符合条件，触发提醒: 取货" + card[0] + "米 送货" + card[1] + "米"
-                    + (highFloor ? " 高楼层" + floor + "楼" : ""));
-            AlertSender.send(this, card[0], card[1], highFloor ? floor : 0);
-        }
-    }
-
-    /** 顺路比对结果。matched=false 时 reason 说明拦截原因；matched=true 时 detail 用于提醒文案。 */
-    private static class RouteCheckResult {
-        boolean matched;
-        String reason = "";
-        String detail = "";
-    }
-
-    /**
-     * 把订单首卡的取货/送货地址解析成坐标，与设置的希望取货/送货点做顺路比对。
-     * 只在后台线程调用（内部会走高德同步反查）。
-     */
-    private RouteCheckResult routeCheck(String text, List<Integer> tops) {
-        RouteCheckResult result = new RouteCheckResult();
-        SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
-        float pickupLat = prefs.getFloat(RoutePreferenceActivity.KEY_ROUTE_PICKUP_LAT, Float.NaN);
-        float pickupLng = prefs.getFloat(RoutePreferenceActivity.KEY_ROUTE_PICKUP_LNG, Float.NaN);
-        float deliveryLat = prefs.getFloat(RoutePreferenceActivity.KEY_ROUTE_DELIVERY_LAT, Float.NaN);
-        float deliveryLng = prefs.getFloat(RoutePreferenceActivity.KEY_ROUTE_DELIVERY_LNG, Float.NaN);
-        if (Float.isNaN(pickupLat) || Float.isNaN(pickupLng)
-                || Float.isNaN(deliveryLat) || Float.isNaN(deliveryLng)) {
-            result.reason = "顺路偏好坐标未保存，请重新打开设置页保存";
-            return result;
-        }
-        String[] addresses = OrderParser.parseFirstCardAddresses(text, tops);
-        if (addresses == null) {
-            result.reason = "未解析到订单取货/送货地址（首卡结构不匹配）";
-            return result;
-        }
-        if (routeGeocoder == null) {
-            routeGeocoder = new RouteGeocoder(this);
-        }
-        routeGeocoder.refreshRegion();
-        RouteMatcher.GeoPoint orderPickup = routeGeocoder.resolve(addresses[0]);
-        RouteMatcher.GeoPoint orderDelivery = routeGeocoder.resolve(addresses[1]);
-        Log.d(TAG, "顺路地址解析: 取货[" + addresses[0] + "]="
-                + (orderPickup == null ? "失败" : orderPickup.lat + "," + orderPickup.lng)
-                + " 送货[" + addresses[1] + "]="
-                + (orderDelivery == null ? "失败" : orderDelivery.lat + "," + orderDelivery.lng));
-        if (orderPickup == null || orderDelivery == null) {
-            result.reason = "订单地址无法解析（取货"
-                    + (orderPickup == null ? "失败" : "OK") + "，送货"
-                    + (orderDelivery == null ? "失败" : "OK")
-                    + "）：未标记且高德反查失败，可在地点管理中补充标记";
-            return result;
-        }
-        RouteMatcher.Route prefRoute = new RouteMatcher.Route(
-                new RouteMatcher.GeoPoint(pickupLat, pickupLng),
-                new RouteMatcher.GeoPoint(deliveryLat, deliveryLng));
-        RouteMatcher.Route orderRoute = new RouteMatcher.Route(orderPickup, orderDelivery);
-        int pickupLimit = prefs.getInt(RouteTestActivity.KEY_PICKUP_LIMIT, RouteTestActivity.DEFAULT_PICKUP_LIMIT);
-        int deliveryLimit = prefs.getInt(RouteTestActivity.KEY_DELIVERY_LIMIT, RouteTestActivity.DEFAULT_DELIVERY_LIMIT);
-        int angleLimit = prefs.getInt(RouteTestActivity.KEY_ANGLE_LIMIT, RouteTestActivity.DEFAULT_ANGLE_LIMIT);
-        RouteMatcher.CompareResult cr = RouteMatcher.compare(
-                prefRoute, orderRoute, pickupLimit, deliveryLimit, angleLimit);
-        String angleText = cr.angleDegrees < 0 ? "不可算"
-                : String.format(Locale.CHINA, "%.1f度", cr.angleDegrees);
-        result.detail = "取货差" + formatMeters(cr.pickupMeters)
-                + "，送货差" + formatMeters(cr.deliveryMeters)
-                + "，夹角" + angleText;
-        result.matched = cr.matched;
-        if (!cr.matched) {
-            result.reason = "取货差" + formatMeters(cr.pickupMeters) + "(上限" + pickupLimit + "m)"
-                    + "，送货差" + formatMeters(cr.deliveryMeters) + "(上限" + deliveryLimit + "m)"
-                    + "，夹角" + angleText + "(上限" + angleLimit + "度)";
-        }
-        Log.d(TAG, "顺路比对: " + result.detail + " => " + (result.matched ? "顺路" : "不顺路"));
-        return result;
-    }
-
-    /** 记录最近被顺路过滤拦截的订单指纹（最多10个），避免每轮轮询重复反查。 */
-    private void rememberRouteRejected(String fingerprint) {
-        recentRouteRejectedFingerprints.remove(fingerprint);
-        recentRouteRejectedFingerprints.add(0, fingerprint);
-        while (recentRouteRejectedFingerprints.size() > 10) {
-            recentRouteRejectedFingerprints.remove(recentRouteRejectedFingerprints.size() - 1);
-        }
-    }
-
-    private static String formatMeters(double meters) {
-        if (meters < 1000) {
-            return Math.round(meters) + "m";
-        }
-        return String.format(Locale.CHINA, "%.1fkm", meters / 1000);
     }
 
     @Override
@@ -1160,6 +1162,7 @@ public class OrderMonitorService extends AccessibilityService {
         mainHandler.removeCallbacks(pendingCheck);
         mainHandler.removeCallbacks(periodicScan);
         cancelWatchdog();
+        RiderLocation.get(this).stop();
         if (voiceGrabController != null) {
             voiceGrabController.stop();
             voiceGrabController = null;

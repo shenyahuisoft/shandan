@@ -47,7 +47,7 @@ public class RouteTestActivity extends AppCompatActivity
     public static final int DEFAULT_ANGLE_LIMIT = 30;
 
     private static final int[] PICKUP_LIMITS = {500, 1000, 1500, 2000};
-    private static final int[] DELIVERY_LIMITS = {1000, 2000, 3000, 4000};
+    private static final int[] DELIVERY_LIMITS = {1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000};
     private static final int[] ANGLE_LIMITS = {15, 30, 45, 60};
 
     private AutoCompleteTextView r1PickupInput;
