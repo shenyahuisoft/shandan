@@ -26,6 +26,9 @@ final class OrderEvaluator {
     /** 地址达到这个楼层及以上时，在提醒中特别标注步梯高楼层。 */
     private static final int STAIR_FLOOR_ALERT = 6;
     private static final int MAX_RECENT_FINGERPRINTS = 10;
+    /** 同一订单提醒后的去重有效期：10 分钟内不再重复提示。 */
+    private static final long ALERT_DEDUP_WINDOW_MS = 10 * 60 * 1000L;
+    private static final int MAX_ALERTED_FINGERPRINTS = 100;
     /** 地址解析失败后的重试冷却，避免每轮扫描都狂刷高德接口。 */
     private static final long ROUTE_RETRY_COOLDOWN_MS = 8_000L;
     private final java.util.Map<String, Long> routeRetryAt =
@@ -50,7 +53,13 @@ final class OrderEvaluator {
     }
 
     private final Context appContext;
-    private final List<String> recentOrderFingerprints = new ArrayList<>();
+    private final java.util.Map<String, Long> recentOrderFingerprints =
+            new java.util.LinkedHashMap<String, Long>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, Long> eldest) {
+                    return size() > MAX_ALERTED_FINGERPRINTS;
+                }
+            };
     private final List<String> recentRouteRejectedFingerprints = new ArrayList<>();
     private final Object lock = new Object();
     private volatile long lastAlertAt;
@@ -432,15 +441,25 @@ final class OrderEvaluator {
     }
 
     private boolean hasRecentOrderLocked(String fingerprint) {
-        return recentOrderFingerprints.contains(fingerprint);
+        Long alertedAt = recentOrderFingerprints.get(fingerprint);
+        if (alertedAt == null) return false;
+        if (System.currentTimeMillis() - alertedAt < ALERT_DEDUP_WINDOW_MS) {
+            return true;
+        }
+        recentOrderFingerprints.remove(fingerprint);
+        return false;
     }
 
     private void rememberOrderLocked(String fingerprint) {
-        recentOrderFingerprints.remove(fingerprint);
-        recentOrderFingerprints.add(0, fingerprint);
-        while (recentOrderFingerprints.size() > MAX_RECENT_FINGERPRINTS) {
-            recentOrderFingerprints.remove(recentOrderFingerprints.size() - 1);
+        long now = System.currentTimeMillis();
+        java.util.Iterator<java.util.Map.Entry<String, Long>> it =
+                recentOrderFingerprints.entrySet().iterator();
+        while (it.hasNext()) {
+            if (now - it.next().getValue() >= ALERT_DEDUP_WINDOW_MS) {
+                it.remove();
+            }
         }
+        recentOrderFingerprints.put(fingerprint, now);
     }
 
     private boolean hasRecentRouteRejected(String fingerprint) {

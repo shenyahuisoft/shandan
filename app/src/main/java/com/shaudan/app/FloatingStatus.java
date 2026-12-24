@@ -25,6 +25,8 @@ public final class FloatingStatus {
     private static TextView badgeView;
     private static Context appContext;
     private static boolean actionMode;
+    private static boolean grabToggleMode;
+    private static boolean grabRefreshEnabled;
     private static String actionText = "📌 设为顺路送货";
     private static Runnable actionCallback;
     private static final Runnable resetRunnable = FloatingStatus::applyIdleOrActionAppearance;
@@ -81,13 +83,48 @@ public final class FloatingStatus {
         Context app = context.getApplicationContext();
         String targetLabel = (label == null || label.isEmpty()) ? "📌 设为顺路送货" : label;
         mainHandler.post(() -> {
-            if (visible == actionMode && (!visible || targetLabel.equals(actionText)) && overlayView != null) {
+            if (visible == actionMode && !grabToggleMode
+                    && (!visible || targetLabel.equals(actionText)) && overlayView != null) {
                 actionCallback = visible ? onClick : null;
                 return;
             }
             actionMode = visible;
+            grabToggleMode = false;
             actionText = targetLabel;
             actionCallback = visible ? onClick : null;
+            if (overlayView == null) {
+                showOnMainThread(app);
+            }
+            if (overlayView == null || overlayParams == null) return;
+            overlayParams.flags = visible
+                    ? WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    : (WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            try {
+                WindowManager wm = app.getSystemService(WindowManager.class);
+                wm.updateViewLayout(overlayView, overlayParams);
+            } catch (Exception ignored) {
+            }
+            mainHandler.removeCallbacks(resetRunnable);
+            applyIdleOrActionAppearance();
+        });
+    }
+
+    /** 待抢单列表页快捷开关：点击即可在蜂鸟页面内直接开启/暂停自动刷新。 */
+    public static void setGrabRefreshToggle(Context context, boolean visible,
+                                            boolean refreshEnabled, Runnable onToggle) {
+        Context app = context.getApplicationContext();
+        mainHandler.post(() -> {
+            if (visible == grabToggleMode && !actionMode
+                    && (!visible || refreshEnabled == grabRefreshEnabled)
+                    && overlayView != null) {
+                actionCallback = visible ? onToggle : null;
+                return;
+            }
+            actionMode = false;
+            grabToggleMode = visible;
+            grabRefreshEnabled = refreshEnabled;
+            actionCallback = visible ? onToggle : null;
             if (overlayView == null) {
                 showOnMainThread(app);
             }
@@ -120,6 +157,17 @@ public final class FloatingStatus {
             overlayView.setOnClickListener(v -> {
                 if (actionCallback != null) actionCallback.run();
             });
+        } else if (grabToggleMode) {
+            overlayView.setText(grabRefreshEnabled ? "⏸ 关闭自动刷新" : "🔄 打开自动刷新");
+            overlayView.setTextSize(12);
+            overlayView.setTypeface(null, Typeface.BOLD);
+            overlayView.setPadding(dp(appContext, 12), dp(appContext, 5),
+                    dp(appContext, 12), dp(appContext, 5));
+            setBgColor(grabRefreshEnabled ? 0xCC2E7D32 : 0xEEF57C00);
+            overlayView.setAlpha(0.92f);
+            overlayView.setOnClickListener(v -> {
+                if (actionCallback != null) actionCallback.run();
+            });
         } else {
             overlayView.setText("🟢 闪单监控中");
             overlayView.setTextSize(11);
@@ -148,6 +196,7 @@ public final class FloatingStatus {
             mainHandler.removeCallbacks(hideBadgeRunnable);
             removeBadgeOnMainThread();
             actionMode = false;
+            grabToggleMode = false;
             actionCallback = null;
             if (overlayView == null) return;
             try {

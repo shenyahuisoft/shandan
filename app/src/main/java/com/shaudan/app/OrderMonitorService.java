@@ -822,13 +822,18 @@ public class OrderMonitorService extends AccessibilityService {
         resolveTabBar();
         boolean onDetail = (tabBarTop < 0 || tabBarBottom < 0)
                 && OrderParser.isOrderDetailPage(textBuilder.toString());
+        boolean grabPage = !onDetail && isGrabPage();
         if (onDetail) {
             String label = OrderParser.detailPageLabel(textBuilder.toString());
             FloatingStatus.setDetailAction(this, true, label, this::setDeliveryTargetFromCurrentScreen);
+        } else if (grabPage) {
+            boolean autoRefresh = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
+                    .getBoolean(MainActivity.KEY_AUTO_REFRESH, MainActivity.DEFAULT_AUTO_REFRESH);
+            FloatingStatus.setGrabRefreshToggle(this, true, autoRefresh, this::toggleAutoRefreshFromOverlay);
         } else {
             FloatingStatus.setDetailAction(this, false, null, null);
         }
-        if (!isGrabPage()) {
+        if (!grabPage) {
             FloatingStatus.hideRouteBadge(this);
             String reason = selectedTab == null ? "未识别到待抢单页" : "当前页签: " + selectedTab;
             if (hasTaskMarker) reason += " (任务页)";
@@ -934,6 +939,19 @@ public class OrderMonitorService extends AccessibilityService {
         if (cx < w / 3) return 0;
         if (cx < w * 2 / 3) return 1;
         return 2;
+    }
+
+    /** 在待抢单列表页顶部悬浮条一键切换自动刷新开关，无需切回闪单主界面。 */
+    private void toggleAutoRefreshFromOverlay() {
+        SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        boolean next = !prefs.getBoolean(MainActivity.KEY_AUTO_REFRESH, MainActivity.DEFAULT_AUTO_REFRESH);
+        prefs.edit().putBoolean(MainActivity.KEY_AUTO_REFRESH, next).apply();
+        if (next) {
+            nextRefreshAt = 0L;
+        }
+        FloatingStatus.setGrabRefreshToggle(this, true, next, this::toggleAutoRefreshFromOverlay);
+        Toast.makeText(this, next ? "自动刷新已开启" : "自动刷新已关闭（可手动刷新）",
+                Toast.LENGTH_SHORT).show();
     }
 
     private void updateScreenChange(String text) {

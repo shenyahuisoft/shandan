@@ -334,6 +334,7 @@ public class MainActivity extends AppCompatActivity {
         deliveryInput.setEnabled(!started);
         highPriceInput.setEnabled(!started);
         refreshSlider.setEnabled(!started);
+        autoRefreshCheck.setChecked(prefs.getBoolean(KEY_AUTO_REFRESH, DEFAULT_AUTO_REFRESH));
         autoRefreshCheck.setEnabled(!started);
         voiceGrabCheck.setEnabled(started);
         // 提醒音量运行中也可以随时调，不随开始/结束禁用。
