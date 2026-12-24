@@ -265,13 +265,13 @@
                 style="@style/FieldLabel"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="夹角上限（度）" />
+                android:text="走廊半宽（米）" />
 
             <Spinner
                 android:id="@+id/pref_angle_limit_spinner"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:entries="@array/route_angle_limit_options"
+                android:entries="@array/route_corridor_width_options"
                 android:spinnerMode="dropdown" />
         </LinearLayout>
     </LinearLayout>

@@ -32,4 +32,5 @@ dependencies {
     implementation 'com.google.android.material:material:1.11.0'
     implementation 'com.amap.api:3dmap:10.0.600'
     implementation files('libs/search-9.7.1.jar')
+    testImplementation 'junit:junit:4.13.2'
 }

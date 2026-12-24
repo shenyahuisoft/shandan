@@ -51,6 +51,8 @@ final class RouteMatcher {
         final double deliveryMeters;
         /** 两条线路夹角（度）；任一段太短无法计算时为 -1。 */
         final double angleDegrees;
+        /** 矩形走廊模式下，送货点到参考线路的横向偏离距离（米）；未计算时为 -1。 */
+        final double lateralMeters;
         final boolean pickupOk;
         final boolean deliveryOk;
         final boolean angleOk;
@@ -58,9 +60,15 @@ final class RouteMatcher {
 
         CompareResult(double pickupMeters, double deliveryMeters, double angleDegrees,
                       boolean pickupOk, boolean deliveryOk, boolean angleOk) {
+            this(pickupMeters, deliveryMeters, angleDegrees, -1, pickupOk, deliveryOk, angleOk);
+        }
+
+        CompareResult(double pickupMeters, double deliveryMeters, double angleDegrees,
+                      double lateralMeters, boolean pickupOk, boolean deliveryOk, boolean angleOk) {
             this.pickupMeters = pickupMeters;
             this.deliveryMeters = deliveryMeters;
             this.angleDegrees = angleDegrees;
+            this.lateralMeters = lateralMeters;
             this.pickupOk = pickupOk;
             this.deliveryOk = deliveryOk;
             this.angleOk = angleOk;
@@ -200,6 +208,47 @@ final class RouteMatcher {
         boolean angleOk = angle < 0 || angle < angleLimitDegrees;
         return new CompareResult(pickupMeters, deliveryMeters, angle,
                 pickupOk, deliveryOk, angleOk);
+    }
+
+    /**
+     * 矩形走廊顺路判定：
+     * 以参考线路 A(取货/当前位置) → B(希望送货) 为中线，向左右各延伸 corridorHalfWidthMeters 形成矩形走廊。
+     * 订单取货点在 pickupLimitMeters 内，且送货点落在走廊内（不反方向、不远超终点、横向偏离 ≤ W）即算顺路。
+     */
+    static CompareResult compareCorridor(Route refRoute, Route orderRoute,
+                                         double pickupLimitMeters,
+                                         double corridorHalfWidthMeters,
+                                         double deliveryLimitMeters) {
+        double pickupMeters = GeoMath.haversineMeters(
+                refRoute.pickup.lat, refRoute.pickup.lng,
+                orderRoute.pickup.lat, orderRoute.pickup.lng);
+        double deliveryMeters = GeoMath.haversineMeters(
+                refRoute.delivery.lat, refRoute.delivery.lng,
+                orderRoute.delivery.lat, orderRoute.delivery.lng);
+        double angle = angleBetween(refRoute, orderRoute);
+        boolean pickupOk = pickupMeters <= pickupLimitMeters;
+
+        double midLat = Math.toRadians((refRoute.pickup.lat + refRoute.delivery.lat) / 2);
+        double[] vRef = toMetersVector(refRoute.pickup, refRoute.delivery, midLat);
+        double refLen = Math.hypot(vRef[0], vRef[1]);
+        double lateralMeters;
+        boolean corridorOk;
+        if (refLen < MIN_ANGLE_SEGMENT_METERS) {
+            // 已快到终点（<300m），退化为以终点为圆心
+            lateralMeters = deliveryMeters;
+            corridorOk = deliveryMeters <= Math.max(corridorHalfWidthMeters, deliveryLimitMeters);
+        } else {
+            double ux = vRef[0] / refLen;
+            double uy = vRef[1] / refLen;
+            double[] vD = toMetersVector(refRoute.pickup, orderRoute.delivery, midLat);
+            double along = vD[0] * ux + vD[1] * uy;
+            lateralMeters = Math.abs(vD[0] * uy - vD[1] * ux);
+            boolean forwardOk = along >= -200 && along <= refLen + corridorHalfWidthMeters;
+            boolean lateralOk = lateralMeters <= corridorHalfWidthMeters;
+            corridorOk = forwardOk && lateralOk;
+        }
+        return new CompareResult(pickupMeters, deliveryMeters, angle, lateralMeters,
+                pickupOk, corridorOk, true);
     }
 
     /** 两条线路的夹角（度）；任一段太短无法计算时返回 -1。 */

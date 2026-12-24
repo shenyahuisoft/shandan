@@ -332,11 +332,11 @@ final class OrderEvaluator {
         RouteMatcher.Route orderRoute = new RouteMatcher.Route(orderPickup, orderDelivery);
         int pickupLimit = prefs.getInt(RouteTestActivity.KEY_PICKUP_LIMIT, RouteTestActivity.DEFAULT_PICKUP_LIMIT);
         int deliveryLimit = prefs.getInt(RouteTestActivity.KEY_DELIVERY_LIMIT, RouteTestActivity.DEFAULT_DELIVERY_LIMIT);
-        int angleLimit = prefs.getInt(RouteTestActivity.KEY_ANGLE_LIMIT, RouteTestActivity.DEFAULT_ANGLE_LIMIT);
-        RouteMatcher.CompareResult cr = RouteMatcher.compare(
-                prefRoute, orderRoute, pickupLimit, deliveryLimit, angleLimit);
-        String angleText = cr.angleDegrees < 0 ? "不可算"
-                : String.format(Locale.CHINA, "%.1f度", cr.angleDegrees);
+        int corridorWidth = prefs.getInt(RoutePreferenceActivity.KEY_CORRIDOR_WIDTH,
+                RoutePreferenceActivity.DEFAULT_CORRIDOR_WIDTH);
+        RouteMatcher.CompareResult cr = RouteMatcher.compareCorridor(
+                prefRoute, orderRoute, pickupLimit, corridorWidth, deliveryLimit);
+        String lateralText = cr.lateralMeters < 0 ? "不可算" : formatMeters(cr.lateralMeters);
         String cleanDelivery = cleanDisplayDelivery(addresses[1]);
         String spoken = AudioAlertPlayer.resolveSpokenCommunity(appContext, cleanDelivery, orderDelivery);
         if (!spoken.isEmpty() && !cleanDelivery.contains(spoken)) {
@@ -375,20 +375,11 @@ final class OrderEvaluator {
                             + ")，送货点距目标" + formatMeters(cr.deliveryMeters) + "过远";
                 }
             } else if (cr.deliveryMeters > ARRIVED_TARGET_RADIUS_M) {
-                // 送货点不在目标点500m跟前时（如送货上限设了10km按方向找单），必须保证真正往目标方向前进：
-                // 同方向越过目标点继续往前 -> forward > 0 且方位一致 -> 放行；
-                // 退回身后取货且送完还在身后/侧后方 -> forward <= 0 或方位偏离过大 -> 拦截。
+                // 送货点不在目标点500m跟前时，保证送货点在当前位置前方（不往身后跑）
                 double forward = RouteMatcher.forwardProjectionMeters(liveHere, targetDelivery, orderDelivery);
-                double deliveryHeading = RouteMatcher.angleBetween(
-                        prefRoute, new RouteMatcher.Route(liveHere, orderDelivery));
-                int maxHeading = Math.max(angleLimit + 15, 60);
                 if (!Double.isNaN(forward) && forward <= 0) {
                     matched = false;
                     extraRejectReason = "反方向拦截：送货点在当前位置身后(前进投影" + Math.round(forward) + "m)";
-                } else if (deliveryHeading >= 0 && deliveryHeading > maxHeading) {
-                    matched = false;
-                    extraRejectReason = String.format(Locale.CHINA,
-                            "反方向拦截：送货方位偏离目标%.1f度(上限%d度)", deliveryHeading, maxHeading);
                 }
             }
         } else if (matched) {
@@ -406,13 +397,13 @@ final class OrderEvaluator {
         result.detail = (cleanDelivery.isEmpty() ? "" : "送往：" + cleanDelivery + "｜")
                 + "取货差" + formatMeters(cr.pickupMeters) + modeNote
                 + "，送货差" + formatMeters(cr.deliveryMeters)
-                + "，夹角" + angleText;
+                + "，横向偏离" + lateralText;
         result.matched = matched;
         if (!matched) {
             result.reason = !extraRejectReason.isEmpty() ? extraRejectReason
                     : "取货差" + formatMeters(cr.pickupMeters) + "(上限" + pickupLimit + "m)"
-                    + "，送货差" + formatMeters(cr.deliveryMeters) + "(上限" + deliveryLimit + "m)"
-                    + "，夹角" + angleText + "(上限" + angleLimit + "度)";
+                    + "，送货差" + formatMeters(cr.deliveryMeters)
+                    + "，横向偏离" + lateralText + "(走廊半宽" + corridorWidth + "m)";
         }
         Log.d(TAG, "顺路比对: " + result.detail + " => "
                 + (result.matched ? "顺路" : "不顺路(" + result.reason + ")"));

@@ -1,6 +1,10 @@
-toolchain/
 .gradle/
 build/
+app/build/
 local.properties
 *.iml
 .idea/
+/*.png
+/*.xml
+/*.bak
+/*.db

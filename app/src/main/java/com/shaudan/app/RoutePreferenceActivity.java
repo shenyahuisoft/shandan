@@ -54,9 +54,11 @@ public class RoutePreferenceActivity extends AppCompatActivity {
     private static final int REQ_PICKUP_MAP = 1001;
     private static final int REQ_DELIVERY_MAP = 1002;
 
+    public static final String KEY_CORRIDOR_WIDTH = "route_corridor_width_meters";
+    public static final int DEFAULT_CORRIDOR_WIDTH = 1000;
     private static final int[] PICKUP_LIMITS = {500, 1000, 1500, 2000};
     private static final int[] DELIVERY_LIMITS = {1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000};
-    private static final int[] ANGLE_LIMITS = {15, 30, 45, 60};
+    private static final int[] CORRIDOR_WIDTHS = {500, 1000, 1500, 2000, 3000};
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -179,7 +181,7 @@ public class RoutePreferenceActivity extends AppCompatActivity {
         angleLimitSpinner = findViewById(R.id.pref_angle_limit_spinner);
         bindSpinner(pickupLimitSpinner, R.array.route_pickup_limit_options);
         bindSpinner(deliveryLimitSpinner, R.array.route_delivery_limit_options);
-        bindSpinner(angleLimitSpinner, R.array.route_angle_limit_options);
+        bindSpinner(angleLimitSpinner, R.array.route_corridor_width_options);
         pickupLimitSpinner.setSelection(indexFor(
                 prefs.getInt(RouteTestActivity.KEY_PICKUP_LIMIT, RouteTestActivity.DEFAULT_PICKUP_LIMIT),
                 PICKUP_LIMITS, 1));
@@ -187,8 +189,8 @@ public class RoutePreferenceActivity extends AppCompatActivity {
                 prefs.getInt(RouteTestActivity.KEY_DELIVERY_LIMIT, RouteTestActivity.DEFAULT_DELIVERY_LIMIT),
                 DELIVERY_LIMITS, 1));
         angleLimitSpinner.setSelection(indexFor(
-                prefs.getInt(RouteTestActivity.KEY_ANGLE_LIMIT, RouteTestActivity.DEFAULT_ANGLE_LIMIT),
-                ANGLE_LIMITS, 1));
+                prefs.getInt(KEY_CORRIDOR_WIDTH, DEFAULT_CORRIDOR_WIDTH),
+                CORRIDOR_WIDTHS, 1));
 
         statusText = findViewById(R.id.pref_status);
         currentLocationText = findViewById(R.id.pref_current_location_text);
@@ -386,8 +388,8 @@ public class RoutePreferenceActivity extends AppCompatActivity {
                         selected(pickupLimitSpinner, RouteTestActivity.DEFAULT_PICKUP_LIMIT))
                 .putInt(RouteTestActivity.KEY_DELIVERY_LIMIT,
                         selected(deliveryLimitSpinner, RouteTestActivity.DEFAULT_DELIVERY_LIMIT))
-                .putInt(RouteTestActivity.KEY_ANGLE_LIMIT,
-                        selected(angleLimitSpinner, RouteTestActivity.DEFAULT_ANGLE_LIMIT))
+                .putInt(KEY_CORRIDOR_WIDTH,
+                        selected(angleLimitSpinner, DEFAULT_CORRIDOR_WIDTH))
                 .apply();
         statusText.setText("正在解析地址坐标，请稍候…");
         saveButton.setEnabled(false);
